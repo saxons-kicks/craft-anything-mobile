@@ -954,6 +954,14 @@ fn project_play(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErro
             }
         },
     };
+    // Bind final player selection to the consent decision: if outputs changed between `Engine::call`
+    // and dispatch so automatic selection now resolves to Android, refuse unless Android play was
+    // explicitly authorized.
+    if player.id() == crate::play::Android::ID && !ctx.session.android_play_authorized {
+        return Err(ToolError::new(ErrorCode::ConsentRequired, "Play the finished project runs code or changes a device, so it needs your OK first.")
+            .with_remediation("Approve it when asked, or allow it for this project in Settings.")
+            .with_details(json!({"tool": crate::play::ANDROID_CONSENT_KEY})));
+    }
     let req = crate::play::PlayRequest { another: p.another, device: p.device, no_window: p.no_window };
     let mut out = player.play(ctx, &ws, &req)?;
     if let Value::Object(map) = &mut out {

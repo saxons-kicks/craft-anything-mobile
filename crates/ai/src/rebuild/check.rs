@@ -148,10 +148,11 @@ fn own_unity_check(app: &Path, editor: &Path, stop: &CheckStop, env: &[(&str, &O
 }
 
 fn own_build(app: &Path, tool: &stacks::Toolchain, stop: &CheckStop, env: &[(&str, &OsStr)]) -> Result<(bool, String), ToolError> {
-    match run_tool(app, tool, &tool.build, 2 * 60, stop, env) {
-        Ok((true, _)) => Ok((true, format!("`{}` passed.", tool.build.join(" ")))),
-        Ok((false, out)) => Ok((false, format!("Build failed (`{}`): {}", tool.build.join(" "), error_lines(&out)))),
-        Err(e) => step_error(&format!("build (`{}`)", tool.build.join(" ")), e),
+    let build = tool.build_command(app);
+    match run_tool(app, tool, &build, 2 * 60, stop, env) {
+        Ok((true, _)) => Ok((true, format!("`{}` passed.", build.join(" ")))),
+        Ok((false, out)) => Ok((false, format!("Build failed (`{}`): {}", build.join(" "), error_lines(&out)))),
+        Err(e) => step_error(&format!("build (`{}`)", build.join(" ")), e),
     }
 }
 

@@ -439,6 +439,8 @@ impl Engine {
         // tool's schema says the value is one, it's read as one rather than refused. A builder
         // used to retry the refused call until the run was out of room (#1825).
         let params = tool::params_as_schema(&self.registry.input_schema(&spec), params);
+        let android_play_authorized = opts.consent == Consent::Granted
+            || (followed && (!session.settings.ask_before_running || session.project.as_ref().is_some_and(|p| p.is_allowed(play::ANDROID_CONSENT_KEY))));
         if spec.effects.needs_consent() && opts.consent != Consent::Granted {
             let consent_key = if spec.id == "project_play" { play::consent_key(&params, &session) } else { spec.id };
             // Approvals last seen aren't approvals now: the person may have turned asking back on.
@@ -451,10 +453,13 @@ impl Engine {
         }
         let run = spec.run;
         let invoke = |session: &mut Session| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            session.android_play_authorized = spec.id == "project_play" && android_play_authorized;
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut ctx = Ctx { tool: spec.id, session, cancel: opts.cancel.clone(), progress: opts.progress, caller: opts.caller };
                 run(&mut ctx, params)
-            }))
+            }));
+            session.android_play_authorized = false;
+            res
         };
         if spec.id == tools::site_sign_in::SIGN_IN_TOOL {
             // Sign-in needs launch settings, not exclusive access to the person's live session.

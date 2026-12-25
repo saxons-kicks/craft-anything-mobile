@@ -93,7 +93,9 @@ launch = [{ file = "target/*.jar", command = ["java", "-jar", "{file}"], runnabl
 # An Android app module (`app/src/main/AndroidManifest.xml`) builds a debug APK, which lands in
 # <module>/build/outputs/apk/debug/. Before plain Gradle, which would only `assemble` a jar. A
 # Kotlin Multiplatform app keeps its Android manifest in `src/androidMain/` (the older layouts in
-# `src/main/`).
+# `src/main/`). When a root Gradle project also builds a desktop JAR alongside a child Android
+# module, `Toolchain::build_command` appends `:assemble` after `assembleDebug` so the root JAR is
+# rebuilt too without invoking `:app:assembleRelease`.
 [[toolchain]]
 name = "Android (Gradle)"
 found_by = ["*/src/main/AndroidManifest.xml", "*/src/androidMain/AndroidManifest.xml"]
