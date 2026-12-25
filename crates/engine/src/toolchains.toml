@@ -101,6 +101,7 @@ jdk = "gradle"
 build = ["gradle", "-q", "assembleDebug"]
 test = ["gradle", "-q", "testDebugUnitTest"]
 local_programs = ["gradlew", "gradlew.bat"]
+launch = [{ file = "build/libs/*.jar", command = ["java", "-jar", "{file}"], runnable_jar = true }]
 
 [[toolchain]]
 name = "Gradle"

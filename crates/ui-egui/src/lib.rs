@@ -2723,12 +2723,13 @@ impl CraftApp {
                         self.state.chat.push(ChatItem::Assistant { text: format!("{intro}\n\n{}", chat::describe_value(&v)), backend: None, streaming: false })
                     }
                     Err(e) if e.code == ErrorCode::ConsentRequired => {
+                        let consent_tool = e.details.as_ref().and_then(|d| d.get("tool")).and_then(Value::as_str).unwrap_or(&tool).to_string();
                         let title = self.engine.registry().get(&tool).map(|s| s.title.to_string()).unwrap_or_else(|| tool.clone());
                         // The card carries a short id; the call it stands for waits here.
                         let id = self.next_consent;
                         self.next_consent += 1;
-                        self.pending_consent.insert(id, (tool.clone(), params, Route::Chat { intro, cta }, detach));
-                        self.state.chat.push(ChatItem::Consent { call_id: format!("ui:{id}"), tool, title, explanation: e.message, answer: None });
+                        self.pending_consent.insert(id, (tool, params, Route::Chat { intro, cta }, detach));
+                        self.state.chat.push(ChatItem::Consent { call_id: format!("ui:{id}"), tool: consent_tool, title, explanation: e.message, answer: None });
                         return;
                     }
                     Err(e) if clean_room::is_refusal(&e) => {

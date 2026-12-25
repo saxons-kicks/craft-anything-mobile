@@ -241,6 +241,9 @@ impl Toolchain {
             if recipe.runnable_jar {
                 files.retain(|f| runnable_jar(f));
             }
+            if recipe.file.ends_with(".csproj") {
+                files.retain(|f| csproj_targets_desktop(f));
+            }
             // `python -m` reads a dot as a subpackage and refuses a hidden folder's leading one.
             if recipe.command.iter().any(|a| a == "{module}") {
                 files.retain(|f| f.parent().and_then(Path::file_name).is_some_and(|n| !n.to_string_lossy().contains('.')));
@@ -317,6 +320,113 @@ fn runnable_jar(jar: &Path) -> bool {
     attribute(&manifest, "Main-Class").is_some_and(|class| !class.is_empty())
 }
 
+/// Whether a `.csproj` file can be launched on this computer with `dotnet run`.
+///
+/// Mobile-only .NET/MAUI projects (declaring only Android/iOS/tvOS/Tizen target frameworks) cannot
+/// be started on the host with `dotnet run`, so excluding them lets Play route their built APK to
+/// Android instead. Projects with no concrete `<TargetFramework(s)>` tags (e.g. stubs or SDK-only
+/// placeholders) keep the default desktop launch behaviour.
+fn csproj_targets_desktop(path: &Path) -> bool {
+    let Ok(bytes) = crate::tools::artifact_tools::read_capped(path, 256 * 1024) else {
+        return true;
+    };
+    let Ok(raw) = std::str::from_utf8(&bytes) else {
+        return true;
+    };
+    let tfms = extract_csproj_tfms(raw);
+    if tfms.is_empty() {
+        return true;
+    }
+    tfms.iter().any(|t| !is_mobile_only_tfm(t))
+}
+
+fn is_mobile_only_tfm(tfm: &str) -> bool {
+    let t = tfm.trim().to_ascii_lowercase();
+    t.contains("-android")
+        || t.contains("-ios")
+        || t.contains("-tvos")
+        || t.contains("-tizen")
+        || t.starts_with("monoandroid")
+        || t.starts_with("xamarin")
+}
+
+/// Strip `<!-- ... -->` XML comments and collect concrete tokens from every `<TargetFramework>`
+/// and `<TargetFrameworks>` element, ignoring MSBuild `$(...)` property references.
+fn extract_csproj_tfms(xml: &str) -> Vec<String> {
+    let mut cleaned = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(start) = rest.find("<!--") {
+        cleaned.push_str(&rest[..start]);
+        let after = &rest[start + 4..];
+        if let Some(end) = after.find("-->") {
+            rest = &after[end + 3..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    cleaned.push_str(rest);
+
+    let lower = cleaned.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut tfms = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let Some(rel) = lower[i..].find('<') else { break };
+        let tag_start = i + rel;
+        let after_lt = &lower[tag_start + 1..];
+        let tag_name = if let Some(after) = after_lt.strip_prefix("targetframeworks") {
+            after.as_bytes().first().is_some_and(|b| matches!(b, b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')).then_some("targetframeworks")
+        } else if let Some(after) = after_lt.strip_prefix("targetframework") {
+            after.as_bytes().first().is_some_and(|b| matches!(b, b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')).then_some("targetframework")
+        } else {
+            None
+        };
+        let Some(tag_name) = tag_name else {
+            i = tag_start + 1;
+            continue;
+        };
+        let mut j = tag_start + 1 + tag_name.len();
+        let mut quote: Option<u8> = None;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = Some(b);
+            } else if b == b'>' {
+                break;
+            }
+            j += 1;
+        }
+        if j >= bytes.len() {
+            break;
+        }
+        let self_closing = cleaned[tag_start + 1..j].trim_end().ends_with('/');
+        let body_start = j + 1;
+        if self_closing {
+            i = body_start;
+            continue;
+        }
+        let close_needle = format!("</{tag_name}");
+        let Some(close_rel) = lower[body_start..].find(&close_needle) else {
+            i = body_start;
+            continue;
+        };
+        let body_end = body_start + close_rel;
+        for token in cleaned[body_start..body_end].split(';') {
+            let trimmed = token.trim();
+            if !trimmed.is_empty() && !trimmed.contains('$') {
+                tfms.push(trimmed.to_string());
+            }
+        }
+        i = body_end + close_needle.len();
+    }
+    tfms
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,9 +454,71 @@ mod tests {
         std::fs::write(dir.path().join("app/src/main/AndroidManifest.xml"), "<manifest/>").unwrap();
         let t = found_in(dir.path()).unwrap();
         assert_eq!((t.name.as_str(), t.build.last().map(String::as_str)), ("Android (Gradle)", Some("assembleDebug")));
+        // A multi-module Gradle project with both an Android manifest and a runnable desktop jar
+        // keeps its `java -jar` launch recipe instead of losing desktop Play.
+        let libs = dir.path().join("build/libs");
+        std::fs::create_dir_all(&libs).unwrap();
+        let runnable = craft_anything_testkit::electron::zip_stored(&[(
+            "META-INF/MANIFEST.MF",
+            b"Manifest-Version: 1.0\r\nMain-Class: com.example.DesktopMain\r\n\r\n",
+        )]);
+        std::fs::write(libs.join("desktop.jar"), &runnable).unwrap();
+        let jar_arg = Path::new("build/libs").join("desktop.jar").display().to_string();
+        assert_eq!(crate::outputs::launch(dir.path(), None), Some((PathBuf::from("java"), vec!["-jar".into(), jar_arg])));
         // A Flutter project, which also holds android/app/src/main/AndroidManifest.xml, builds with Flutter.
         std::fs::write(dir.path().join("pubspec.yaml"), "name: x").unwrap();
         assert_eq!(found_in(dir.path()).map(|t| t.name.as_str()), Some("Flutter"));
+    }
+
+    #[test]
+    fn mobile_only_maui_csproj_does_not_claim_desktop_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let csproj = dir.path().join("Notes.csproj");
+        std::fs::write(
+            &csproj,
+            r#"<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net9.0-android</TargetFramework>
+  </PropertyGroup>
+</Project>"#,
+        )
+        .unwrap();
+        assert_eq!(crate::outputs::launch(dir.path(), None), None, "Android-only .csproj is not a host dotnet-run app");
+
+        std::fs::write(
+            &csproj,
+            r#"<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>net9.0-android35.0;net9.0-ios18.0</TargetFrameworks>
+  </PropertyGroup>
+</Project>"#,
+        )
+        .unwrap();
+        assert_eq!(crate::outputs::launch(dir.path(), None), None, "mobile-only multi-target MAUI .csproj is not a host app");
+
+        std::fs::write(
+            &csproj,
+            r#"<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>net9.0-android;net9.0-ios</TargetFrameworks>
+    <TargetFrameworks Condition="$([MSBuild]::IsOSPlatform('windows'))">$(TargetFrameworks);net9.0-windows10.0.19041.0</TargetFrameworks>
+  </PropertyGroup>
+</Project>"#,
+        )
+        .unwrap();
+        assert!(crate::outputs::launch(dir.path(), None).is_some(), "desktop+mobile MAUI keeps host launch");
+
+        std::fs::write(
+            &csproj,
+            r#"<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- <TargetFramework>net9.0</TargetFramework> -->
+    <TargetFramework>net9.0-android</TargetFramework>
+  </PropertyGroup>
+</Project>"#,
+        )
+        .unwrap();
+        assert_eq!(crate::outputs::launch(dir.path(), None), None, "commented-out TFM must be ignored");
     }
 
     /// React Native's Android project is built by Gradle, not by the package.json that names Node.js;

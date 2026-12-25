@@ -14,7 +14,7 @@ use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_p
 use craft_anything_engines::adb::{self, Adb};
 use craft_anything_engines::android_sdk;
 use craft_anything_engines::emulator::{self, BootPhase, BootWatch, StartOptions, Verdict};
-use craft_anything_evidence::{Authority, Confidence, Coverage, Environment, ErrorCode, EvidenceBuilder, Limitation, Location, Subject, ToolError};
+use craft_anything_evidence::{Authority, Confidence, Coverage, CoverageStatus, Environment, ErrorCode, EvidenceBuilder, Limitation, Location, Subject, ToolError};
 use craft_anything_platform::process::{Cancel, Launch, Launched};
 use craft_anything_platform::sync::Mutex;
 use schemars::JsonSchema;
@@ -327,39 +327,77 @@ pub(crate) fn started_headless(ctx: &mut Ctx<'_>, serial: &str, expected_avd: &s
 
 /// Verify that `serial` (running `expected_avd`) is still the exact headless emulator instance
 /// launched by this engine family and stop ONLY that instance. Returns `Ok(true)` if our verified
-/// headless instance was stopped, or `Ok(false)` if it had already exited or been replaced by a
-/// different instance (leaving any successor untouched).
+/// headless instance was stopped, `Ok(false)` if it had already exited or been confirmed replaced
+/// by a different instance (leaving any successor untouched), or `Err` if identity verification
+/// failed transiently (retaining the headless record so a retry can still verify and stop it).
 pub(crate) fn stop_verified_headless(ctx: &mut Ctx<'_>, serial: &str, expected_avd: &str) -> Result<bool, ToolError> {
-    if !started_headless(ctx, serial, expected_avd) {
-        return Ok(false);
-    }
     let reg = headless(ctx);
-    let rec = {
+    let snapshot = {
         let mut map = reg.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(r) = map.remove(serial) else {
+        let Some(rec) = map.get(serial) else {
             return Ok(false);
         };
-        if r.avd_name != expected_avd {
+        if rec.avd_name != expected_avd {
+            map.remove(serial);
             return Ok(false);
         }
-        r
+        let ended = rec.launched.ended().is_some();
+        if rec.boot_id.is_none() && ended {
+            map.remove(serial);
+            return Ok(false);
+        }
+        (rec.boot_id.clone(), ended)
     };
+    let (expected_boot_id, _ended) = snapshot;
     let adb = quick_adb(ctx).ok_or_else(adb_missing)?;
     let started = Instant::now();
     let deadline = started + STOP_WAIT;
-    match rec.boot_id {
-        Some(ref expected_id) => {
-            // Re-verify boot_id immediately before issuing `emu kill` so a successor reusing
-            // `serial` between `started_headless` and stop is never killed.
-            if emulator_boot_id(&adb, serial).as_deref() != Some(expected_id.as_str()) {
-                return Ok(false);
+    match expected_boot_id {
+        Some(expected_id) => {
+            // Verify boot_id BEFORE removing the record: a transient `None` must retain the
+            // record and fail rather than silently forgetting our headless emulator.
+            match emulator_boot_id(&adb, serial) {
+                Some(current_id) if current_id == expected_id => {
+                    let rec = {
+                        let mut map = reg.0.lock().unwrap_or_else(PoisonError::into_inner);
+                        let matches = map.get(serial).is_some_and(|r| r.avd_name == expected_avd && r.boot_id.as_deref() == Some(expected_id.as_str()));
+                        if matches { map.remove(serial) } else { None }
+                    };
+                    let Some(rec) = rec else {
+                        return Ok(false);
+                    };
+                    let _ = adb.targeted(serial, ["emu", "kill"]);
+                    rec.launched.stop();
+                }
+                Some(_) => {
+                    // Confirmed replacement by a different boot_id: drop our stale record and
+                    // leave the successor untouched.
+                    let mut map = reg.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    if map.get(serial).is_some_and(|r| r.avd_name == expected_avd && r.boot_id.as_deref() == Some(expected_id.as_str())) {
+                        map.remove(serial);
+                    }
+                    return Ok(false);
+                }
+                None => {
+                    return Err(ToolError::new(
+                        ErrorCode::ProgramFailed,
+                        format!("Could not verify whether {serial} ({expected_avd}) is still the headless emulator this session started before stopping it."),
+                    )
+                    .with_remediation("Try again in a moment, or close the emulator manually."));
+                }
             }
-            let _ = adb.targeted(serial, ["emu", "kill"]);
-            rec.launched.stop();
         }
         None => {
             // Without a recorded boot_id, stop only our own launcher child handle directly rather
             // than sending `emu kill` to whatever process may now own `serial`.
+            let rec = {
+                let mut map = reg.0.lock().unwrap_or_else(PoisonError::into_inner);
+                let matches = map.get(serial).is_some_and(|r| r.avd_name == expected_avd && r.boot_id.is_none());
+                if matches { map.remove(serial) } else { None }
+            };
+            let Some(rec) = rec else {
+                return Ok(false);
+            };
             if rec.launched.ended().is_some() {
                 return Ok(false);
             }
@@ -429,6 +467,9 @@ fn adb_emulators_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     if avds.as_ref().is_some_and(|a| a.truncated) {
         lims.push(Limitation::new("truncated", format!("The folder had more than {} entries; the list may be short.", android_sdk::MAX_ENTRIES)));
     }
+    if let Some(err) = avds.as_ref().and_then(|a| a.read_error.as_deref()) {
+        lims.push(Limitation::new("avd_dir_unreadable", format!("Could not read all entries in the virtual device folder: {err}")));
+    }
     if !can_start {
         lims.push(Limitation::new("no_emulator", "No Android SDK with an emulator was found, so adb_emulator_start can't start these."));
     }
@@ -452,6 +493,10 @@ fn adb_emulators_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     let locations: Vec<Location> =
         running.iter().flatten().map(|r| Location::new("device", &r.serial).with_label(r.name.clone().unwrap_or_else(|| r.state.clone()))).collect();
     let count = devices.len() as u64;
+    let mut coverage = Coverage::complete(count);
+    if avds.as_ref().is_some_and(|a| a.truncated || a.read_error.is_some()) {
+        coverage.status = CoverageStatus::Partial;
+    }
     let e = EvidenceBuilder::new(LIST_TOOL, Subject { kind: "engine".into(), sha256: None, name: Some("android-emulator".into()) }, env(ctx))
         .params(json!({"sdk_root": p.sdk_root, "avd_home": p.avd_home}))
         .authority(Authority::OurRun)
@@ -465,7 +510,7 @@ fn adb_emulators_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         .summary(summary)
         .limitations(lims)
         .locations(locations)
-        .coverage(Coverage::complete(count))
+        .coverage(coverage)
         .build()?;
     Ok(ToolOutput::evidence(e))
 }
@@ -1120,5 +1165,48 @@ mod tests {
         let e = Engine::new(crate::testing::session());
         assert_eq!(consented_err(&e, START_TOOL, json!({"name": "Phone"})).code, ErrorCode::EngineMissing);
         assert_eq!(consented_err(&e, STOP_TOOL, json!({"serial": "emulator-5554"})).code, ErrorCode::EngineMissing);
+    }
+
+    #[test]
+    fn list_marks_coverage_partial_when_avd_dir_is_truncated() {
+        let d = tempfile::tempdir().unwrap();
+        for i in 0..=android_sdk::MAX_ENTRIES {
+            fs::write(d.path().join(format!("entry-{i}.txt")), "").unwrap();
+        }
+        let v = call(&Engine::new(crate::testing::session()), LIST_TOOL, json!({"avd_home": d.path()}));
+        assert_eq!(v["coverage"]["status"], "partial");
+        let codes: Vec<&str> = v["limitations"].as_array().unwrap().iter().filter_map(|l| l["code"].as_str()).collect();
+        assert!(codes.contains(&"truncated"), "{codes:?}");
+    }
+
+    #[test]
+    fn stop_verified_headless_retains_record_when_boot_id_probe_fails() {
+        let (_sdk, adb) = sdk_with_programs();
+        let mut session = crate::testing::session();
+        session.settings.engines.tools.adb = Some(adb);
+        let log = session.config_dir().join("dummy.log");
+        let prog = if cfg!(windows) { "cmd.exe" } else { "true" };
+        let args: &[&str] = if cfg!(windows) { &["/C", "exit", "0"] } else { &[] };
+        let launched = Launch::new(prog).args(args).hide_console().log_to(&log).label("dummy").start_watched().unwrap();
+        let reg = Arc::new(HeadlessEmulators::default());
+        reg.0.lock().unwrap_or_else(PoisonError::into_inner).insert(
+            "emulator-5554".into(),
+            HeadlessRecord { avd_name: "Phone".into(), boot_id: Some("boot-123".into()), launched },
+        );
+        session.ext.insert(reg.clone());
+        let noop = |_: crate::tool::Progress| {};
+        let mut ctx = Ctx {
+            tool: "project_play",
+            session: &mut session,
+            cancel: crate::CancelToken::default(),
+            progress: &noop,
+            caller: Caller::Cli,
+        };
+        let err = stop_verified_headless(&mut ctx, "emulator-5554", "Phone").unwrap_err();
+        assert_eq!(err.code, ErrorCode::ProgramFailed);
+        assert!(
+            reg.0.lock().unwrap_or_else(PoisonError::into_inner).contains_key("emulator-5554"),
+            "transient boot_id failure must retain the headless record for retry"
+        );
     }
 }

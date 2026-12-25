@@ -435,19 +435,20 @@ impl Engine {
             }
             return Err(err);
         }
-        if spec.effects.needs_consent() && opts.consent != Consent::Granted {
-            // Approvals last seen aren't approvals now: the person may have turned asking back on.
-            let allowed = followed && (!session.settings.ask_before_running || session.project.as_ref().is_some_and(|p| p.is_allowed(spec.id)));
-            if !allowed {
-                return Err(ToolError::new(ErrorCode::ConsentRequired, format!("{} runs code or changes a device, so it needs your OK first.", spec.title))
-                    .with_remediation("Approve it when asked, or allow it for this project in Settings.")
-                    .with_details(serde_json::json!({"tool": spec.id})));
-            }
-        }
         // A model sometimes writes a number or a boolean as text (`"limit": "200"`): where the
         // tool's schema says the value is one, it's read as one rather than refused. A builder
         // used to retry the refused call until the run was out of room (#1825).
         let params = tool::params_as_schema(&self.registry.input_schema(&spec), params);
+        if spec.effects.needs_consent() && opts.consent != Consent::Granted {
+            let consent_key = if spec.id == "project_play" { play::consent_key(&params, &session) } else { spec.id };
+            // Approvals last seen aren't approvals now: the person may have turned asking back on.
+            let allowed = followed && (!session.settings.ask_before_running || session.project.as_ref().is_some_and(|p| p.is_allowed(consent_key)));
+            if !allowed {
+                return Err(ToolError::new(ErrorCode::ConsentRequired, format!("{} runs code or changes a device, so it needs your OK first.", spec.title))
+                    .with_remediation("Approve it when asked, or allow it for this project in Settings.")
+                    .with_details(serde_json::json!({"tool": consent_key})));
+            }
+        }
         let run = spec.run;
         let invoke = |session: &mut Session| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

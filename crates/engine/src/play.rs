@@ -66,6 +66,37 @@ impl Android {
     pub const ID: &'static str = "android";
 }
 
+/// Separate per-project approval key for Android device play so a saved desktop `"project_play"`
+/// approval cannot escalate to installing and launching an APK on an Android device.
+pub(crate) const ANDROID_CONSENT_KEY: &str = "project_play:android";
+
+/// Determine which consent key `project_play` requires before running.
+pub(crate) fn consent_key(params: &Value, session: &crate::Session) -> &'static str {
+    if let Some(on) = params.get("on").and_then(Value::as_str) {
+        return if on == Android::ID { ANDROID_CONSENT_KEY } else { "project_play" };
+    }
+    if let Some(project) = params.get("project").and_then(Value::as_str)
+        && let Ok(ws) = Workspace::open(Path::new(project))
+    {
+        let app = ws.app_dir();
+        let godot = crate::tools::pin_tools::godot_from_settings(&session.settings);
+        match found(&app, godot.as_deref()) {
+            Some(Android::ID) => return ANDROID_CONSENT_KEY,
+            Some(_) => return "project_play",
+            None => {
+                let scan = crate::outputs::find_debug_apk(&app);
+                if scan.apk.is_some() || scan.truncated || scan.read_failed {
+                    return ANDROID_CONSENT_KEY;
+                }
+            }
+        }
+    }
+    if params.get("device").is_some_and(|v| !v.is_null()) || params.get("no_window").and_then(Value::as_bool) == Some(true) {
+        return ANDROID_CONSENT_KEY;
+    }
+    "project_play"
+}
+
 /// Why a device was used, as the result says it.
 fn how_word(how: crate::android_device::How) -> Value {
     serde_json::to_value(how).unwrap_or(Value::Null)
@@ -149,7 +180,11 @@ impl Player for Android {
                     restarted = true;
                     (start_device(ctx, &name, false)?, Some(name), how)
                 } else {
-                    (serial, Some(name), how)
+                    return Err(ToolError::new(
+                        ErrorCode::ProgramFailed,
+                        format!("{name} ({serial}) changed or exited before it could be reopened with a window."),
+                    )
+                    .with_remediation("Run Play again so a current device is chosen."));
                 }
             }
             Choice::Use { serial, avd, how } => (serial, avd, how),
@@ -328,6 +363,37 @@ mod tests {
         let host = Workspace::create(d.path(), "Game", "A game", TargetRef::None).unwrap();
         let err = play_within_limit(e, serde_json::json!({"project": host.root, "on": "android"}), true).unwrap_err();
         assert_eq!(err.code, ErrorCode::NotFound, "{err:?}");
+    }
+
+    #[test]
+    fn host_play_approval_does_not_authorize_android_play() {
+        use crate::project::{Project, Purpose};
+        use crate::workspace::TargetRef;
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "An Android notes app", TargetRef::None).unwrap();
+        android_app(&ws.app_dir(), false);
+        let mut project = Project::create(&d.path().join("proj"), "Proj", Purpose::default()).unwrap();
+        project.meta.allowed_tools.push("project_play".into());
+        let mut s = crate::testing::session();
+        s.settings.deep_mode = false;
+        s.project = Some(project);
+        let e = std::sync::Arc::new(crate::Engine::new(s));
+        let root = ws.root.display().to_string();
+
+        // Explicit `on: "android"` must not inherit the desktop `"project_play"` approval.
+        let err = play_within_limit(e.clone(), serde_json::json!({"project": root, "on": "android"}), false).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ConsentRequired);
+        assert_eq!(err.details.as_ref().and_then(|d| d.get("tool")).and_then(Value::as_str), Some(ANDROID_CONSENT_KEY));
+
+        // Omitting `on` for an Android APK workspace must also require Android consent.
+        let err = play_within_limit(e.clone(), serde_json::json!({"project": root}), false).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ConsentRequired);
+        assert_eq!(err.details.as_ref().and_then(|d| d.get("tool")).and_then(Value::as_str), Some(ANDROID_CONSENT_KEY));
+
+        // Granting `project_play:android` advances past consent (to EngineMissing without adb).
+        e.session().project.as_mut().unwrap().meta.allowed_tools.push(ANDROID_CONSENT_KEY.into());
+        let err = play_within_limit(e, serde_json::json!({"project": root, "on": "android"}), false).unwrap_err();
+        assert_eq!(err.code, ErrorCode::EngineMissing, "{err:?}");
     }
 
     #[test]
