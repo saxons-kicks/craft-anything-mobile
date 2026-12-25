@@ -757,7 +757,11 @@ pub(crate) fn start_emulator(ctx: &mut Ctx<'_>, name: &str, options: StartOption
                 let budget = rem.min(QUICK);
                 emulator_boot_id(&adb.clone().timeout(budget).idle_timeout(budget), &r.serial)
             });
-            headless(ctx).0.lock().unwrap_or_else(PoisonError::into_inner).insert(serial, HeadlessRecord { avd_name: name.to_string(), boot_id, launched: Arc::new(l) });
+            headless(ctx)
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(serial, HeadlessRecord { avd_name: name.to_string(), boot_id, launched: Arc::new(l) });
         } else {
             l.stop();
         }
@@ -1179,10 +1183,10 @@ mod tests {
         let args: &[&str] = if cfg!(windows) { &["-n", "6", "127.0.0.1"] } else { &["5"] };
         let launched = Arc::new(Launch::new(prog).args(args).hide_console().log_to(&log).label("dummy").start_watched().unwrap());
         let reg = Arc::new(HeadlessEmulators::default());
-        reg.0.lock().unwrap_or_else(PoisonError::into_inner).insert(
-            "emulator-5554".into(),
-            HeadlessRecord { avd_name: "Phone".into(), boot_id: Some("boot-123".into()), launched: Arc::clone(&launched) },
-        );
+        reg.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert("emulator-5554".into(), HeadlessRecord { avd_name: "Phone".into(), boot_id: Some("boot-123".into()), launched: Arc::clone(&launched) });
         session.ext.insert(reg.clone());
         let noop = |_: crate::tool::Progress| {};
         let mut ctx = Ctx { tool: "project_play", session: &mut session, cancel: crate::CancelToken::default(), progress: &noop, caller: Caller::Cli };
@@ -1196,10 +1200,10 @@ mod tests {
         // Even without a boot_id, if shutdown is cancelled during `wait_until_gone`, the record is
         // still retained instead of being dropped before shutdown confirmation.
         let launched2 = Arc::new(Launch::new(prog).args(args).hide_console().log_to(&log).label("dummy2").start_watched().unwrap());
-        reg.0.lock().unwrap_or_else(PoisonError::into_inner).insert(
-            "emulator-5556".into(),
-            HeadlessRecord { avd_name: "Phone".into(), boot_id: None, launched: Arc::clone(&launched2) },
-        );
+        reg.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert("emulator-5556".into(), HeadlessRecord { avd_name: "Phone".into(), boot_id: None, launched: Arc::clone(&launched2) });
         let cancelled = crate::CancelToken::default();
         cancelled.cancel();
         let mut ctx2 = Ctx { tool: "project_play", session: &mut session, cancel: cancelled, progress: &noop, caller: Caller::Cli };

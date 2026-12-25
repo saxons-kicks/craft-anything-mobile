@@ -1211,9 +1211,7 @@ pub(crate) fn install_apk(adb: &Adb, serial: &str, apk: &std::path::Path, replac
     if !out.success || !combined.contains("Success") {
         let failure = install_failure(&combined);
         let remediation = match failure.as_deref() {
-            Some("INSTALL_FAILED_ALREADY_EXISTS") => {
-                "This app is already installed on the device; pass replace: true to overwrite it, or uninstall it first."
-            }
+            Some("INSTALL_FAILED_ALREADY_EXISTS") => "This app is already installed on the device; pass replace: true to overwrite it, or uninstall it first.",
             Some("INSTALL_FAILED_UPDATE_INCOMPATIBLE") => {
                 "An app with this package name and another signature is installed; remove it with adb_app_remove, then try again."
             }

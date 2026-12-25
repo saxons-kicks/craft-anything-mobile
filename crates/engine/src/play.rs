@@ -407,13 +407,8 @@ mod tests {
         s2.android_play_authorized = false;
         let spec = crate::Registry::with_all_tools().get("project_play").copied().unwrap();
         let noop = |_: crate::tool::Progress| {};
-        let mut ctx = crate::tool::Ctx {
-            tool: "project_play",
-            session: &mut s2,
-            cancel: crate::CancelToken::default(),
-            progress: &noop,
-            caller: crate::Caller::Mcp,
-        };
+        let mut ctx =
+            crate::tool::Ctx { tool: "project_play", session: &mut s2, cancel: crate::CancelToken::default(), progress: &noop, caller: crate::Caller::Mcp };
         let err = (spec.run)(&mut ctx, serde_json::json!({"project": root})).unwrap_err();
         assert_eq!(err.code, ErrorCode::ConsentRequired);
         assert_eq!(err.details.as_ref().and_then(|d| d.get("tool")).and_then(Value::as_str), Some(ANDROID_CONSENT_KEY));

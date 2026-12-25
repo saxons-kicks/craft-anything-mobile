@@ -5371,10 +5371,12 @@ Owner: maintainers · Status: in progress
 
 ### R6.5 Comparing an Android build with the original
 Owner: open · Status: in progress
-- [x] A screen check: the same walkthrough on both apps, pictures compared, control trees compared
-      by role, text and bounds, each difference said as something to fix (`ScreenCheck`, with
-      `adb_walkthrough_replay` `other_app`: controls by kind and label, a screen's likeness is the
-      share of screens with the same controls in the same places)
+- [x] A screen check: the same walkthrough on both apps, control trees compared by role, text and
+      bounds, with control and layout differences reported as things to fix (`ScreenCheck`, with
+      `adb_walkthrough_replay` `other_app`: controls by kind and label; a screen with matching
+      controls counts as alike unless compared layout bounds differ, and uncomparable layouts are
+      recorded as unknown; picture differences are saved under `checks/round-N/screens/` and do
+      not change the likeness)
 - [x] Record the original's walk during the study (today it must be put in
       capture/android-walkthrough/ with adb_walkthrough_record), and compare bounds: with Run to
       study on and a single APK target, the study installs it on the checks' device (a phone only
@@ -5383,7 +5385,9 @@ Owner: open · Status: in progress
       (`engines::android_walk`) through `adb_walkthrough_record` `append`, and keeps the walk as
       `by: study` (a person's walk is never replaced). The replay compares where controls sit (edges
       as shares of the screen, 4% tolerance; another screen shape isn't compared), and `ScreenCheck`
-      counts a screen alike only with the same controls in the same places
+      counts a screen alike when its controls match and no compared layout differs (a screen with
+      matching controls whose layout couldn't be compared still counts as alike, with the missing
+      layout recorded as an unknown)
 - [x] Run the study walk live on the emulator: a Flutter counter APK on Android 17, Clean room with
       no emulator running (started without a window, package told from the app lists, walk saved
       with `by: study`), the app already installed (skipped, said), Run to study off (said, no
@@ -5395,9 +5399,9 @@ Owner: open · Status: in progress
       first screen that asks for text, a stop during the walk and the next study removing the
       leftover folder, a person's own walk being kept, a built rebuild with a moved button, a replay
       at another density, a study that ends by itself after starting the emulator
-- [ ] In Clean room the study installs the original before it can tell the app was already there
-      (Android 17 installs over it without being asked to replace); it then skips the walk, but the
-      person's installed copy was replaced by the same APK
+- [x] In Clean room pass `-R` on Android 9+ (API 28+, with fallback on older devices) when
+      `replace` is false so `adb install` refuses to replace an already-installed package instead of
+      silently overwriting it on Android 17 before package correlation runs
 - [ ] The Deep study's feed says "Looking inside it (nothing is run)" before a walk that installs
       and starts the original
 - [ ] A way to run only the study from the CLI: `rebuild` goes on to a build with any coding agent
