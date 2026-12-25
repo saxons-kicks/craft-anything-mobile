@@ -342,12 +342,7 @@ fn csproj_targets_desktop(path: &Path) -> bool {
 
 fn is_mobile_only_tfm(tfm: &str) -> bool {
     let t = tfm.trim().to_ascii_lowercase();
-    t.contains("-android")
-        || t.contains("-ios")
-        || t.contains("-tvos")
-        || t.contains("-tizen")
-        || t.starts_with("monoandroid")
-        || t.starts_with("xamarin")
+    t.contains("-android") || t.contains("-ios") || t.contains("-tvos") || t.contains("-tizen") || t.starts_with("monoandroid") || t.starts_with("xamarin")
 }
 
 /// Strip `<!-- ... -->` XML comments and collect concrete tokens from every `<TargetFramework>`
@@ -458,10 +453,8 @@ mod tests {
         // keeps its `java -jar` launch recipe instead of losing desktop Play.
         let libs = dir.path().join("build/libs");
         std::fs::create_dir_all(&libs).unwrap();
-        let runnable = craft_anything_testkit::electron::zip_stored(&[(
-            "META-INF/MANIFEST.MF",
-            b"Manifest-Version: 1.0\r\nMain-Class: com.example.DesktopMain\r\n\r\n",
-        )]);
+        let runnable =
+            craft_anything_testkit::electron::zip_stored(&[("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\r\nMain-Class: com.example.DesktopMain\r\n\r\n")]);
         std::fs::write(libs.join("desktop.jar"), &runnable).unwrap();
         let jar_arg = Path::new("build/libs").join("desktop.jar").display().to_string();
         assert_eq!(crate::outputs::launch(dir.path(), None), Some((PathBuf::from("java"), vec!["-jar".into(), jar_arg])));

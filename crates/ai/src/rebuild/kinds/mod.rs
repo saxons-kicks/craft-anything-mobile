@@ -312,7 +312,11 @@ impl CheckCx<'_> {
         let result = craft_anything_engine::tools::adb_tools::clear_disposable_app_data(&settings, serial, package, expected_apk_sha256, &call_cancel);
         drop(_guard);
         match result {
-            Err(e) if e.code == craft_anything_evidence::ErrorCode::Cancelled && !self.worker.stop.is_cancelled() && self.until.is_some_and(|u| Instant::now() >= u) => {
+            Err(e)
+                if e.code == craft_anything_evidence::ErrorCode::Cancelled
+                    && !self.worker.stop.is_cancelled()
+                    && self.until.is_some_and(|u| Instant::now() >= u) =>
+            {
                 Err(ToolError::new(craft_anything_evidence::ErrorCode::TimedOut, "The check ran past its time limit, so it was stopped."))
             }
             Ok(()) if !self.worker.stop.is_cancelled() && self.until.is_some_and(|u| Instant::now() >= u) => {

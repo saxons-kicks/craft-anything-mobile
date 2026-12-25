@@ -56,7 +56,7 @@ The project should be easy to fork and bend. New features land behind a seam, no
 | M3 Engine depth | More tools, and the known partial ones | open | 314 tools; the open lane |
 | M4 Release | Packaging and signing | maintainers | v0.3.0 released, signed, on every platform; a macOS CLI question remains |
 | M5 Works for real people | What people hit now that the project is public | maintainers | Comes first |
-| M6 Mobile apps | Phone apps get study → build → check → refine: Android first, then iOS | maintainers | Static Android reading, the adb tools and virtual-device start/stop exist; there is an `android` kind, Android stacks, an on-device install check and Play on a device (from the CLI; no button in the app yet); other stacks built for real and a physical phone are still open |
+| M6 Mobile apps | Phone apps get study → build → check → refine: Android first, then iOS | maintainers | Static Android reading, the adb tools and virtual-device start/stop exist; there is an `android` kind, Android stacks, an on-device install check and Play on a device (CLI and desktop Run on Android button); other stacks built for real and a physical phone are still open |
 
 ## Open work
 
@@ -5374,7 +5374,7 @@ Owner: open · Status: in progress
 - [x] A screen check: the same walkthrough on both apps, pictures compared, control trees compared
       by role, text and bounds, each difference said as something to fix (`ScreenCheck`, with
       `adb_walkthrough_replay` `other_app`: controls by kind and label, a screen's likeness is the
-      share of screens with the same controls; bounds are not compared yet)
+      share of screens with the same controls in the same places)
 - [x] Record the original's walk during the study (today it must be put in
       capture/android-walkthrough/ with adb_walkthrough_record), and compare bounds: with Run to
       study on and a single APK target, the study installs it on the checks' device (a phone only
@@ -5412,7 +5412,8 @@ Owner: open · Status: in progress
 - [ ] Save the screen size in a walk and scale taps per device, so a walk replays on a device of
       another size (today the replay device must have the recording's shape)
 - [x] `pm clear` the rebuild's own package before each replay, so every replay starts from the same
-      state (`adb_app_clear_data`, called by `ScreenCheck`)
+      state (internal digest-verified `clear_disposable_app_data` helper called by `ScreenCheck`
+      only for verified disposable installs)
 - [x] Run `ScreenCheck` live on a rebuild and its original (the same run, continued with a 3-tap walk
       recorded on the original: all 4 screens alike, 0 to 3)
 - [ ] The same check on more than one device profile

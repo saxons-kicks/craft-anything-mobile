@@ -14,7 +14,9 @@ use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_p
 use craft_anything_engines::adb::{self, Adb};
 use craft_anything_engines::android_sdk;
 use craft_anything_engines::emulator::{self, BootPhase, BootWatch, StartOptions, Verdict};
-use craft_anything_evidence::{Authority, Confidence, Coverage, CoverageStatus, Environment, ErrorCode, EvidenceBuilder, Limitation, Location, Subject, ToolError};
+use craft_anything_evidence::{
+    Authority, Confidence, Coverage, CoverageStatus, Environment, ErrorCode, EvidenceBuilder, Limitation, Location, Subject, ToolError,
+};
 use craft_anything_platform::process::{Cancel, Launch, Launched};
 use craft_anything_platform::sync::Mutex;
 use schemars::JsonSchema;
@@ -1189,19 +1191,13 @@ mod tests {
         let args: &[&str] = if cfg!(windows) { &["/C", "exit", "0"] } else { &[] };
         let launched = Launch::new(prog).args(args).hide_console().log_to(&log).label("dummy").start_watched().unwrap();
         let reg = Arc::new(HeadlessEmulators::default());
-        reg.0.lock().unwrap_or_else(PoisonError::into_inner).insert(
-            "emulator-5554".into(),
-            HeadlessRecord { avd_name: "Phone".into(), boot_id: Some("boot-123".into()), launched },
-        );
+        reg.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert("emulator-5554".into(), HeadlessRecord { avd_name: "Phone".into(), boot_id: Some("boot-123".into()), launched });
         session.ext.insert(reg.clone());
         let noop = |_: crate::tool::Progress| {};
-        let mut ctx = Ctx {
-            tool: "project_play",
-            session: &mut session,
-            cancel: crate::CancelToken::default(),
-            progress: &noop,
-            caller: Caller::Cli,
-        };
+        let mut ctx = Ctx { tool: "project_play", session: &mut session, cancel: crate::CancelToken::default(), progress: &noop, caller: Caller::Cli };
         let err = stop_verified_headless(&mut ctx, "emulator-5554", "Phone").unwrap_err();
         assert_eq!(err.code, ErrorCode::ProgramFailed);
         assert!(

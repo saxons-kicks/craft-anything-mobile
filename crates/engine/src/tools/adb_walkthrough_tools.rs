@@ -465,13 +465,7 @@ impl ReplayGuard<'_> {
 /// Apply cross-app / external-app package expectations to a replay comparison result so any
 /// capture whose live foreground package disagrees with the expected app (either `expected_package`
 /// for in-app captures or the recorded external package for out-of-app captures) is marked changed.
-fn apply_replay_package_expectation(
-    cmp: &mut Value,
-    old: Option<&Value>,
-    new: &Value,
-    expected_package: &str,
-    original_app_package: Option<&str>,
-) {
+fn apply_replay_package_expectation(cmp: &mut Value, old: Option<&Value>, new: &Value, expected_package: &str, original_app_package: Option<&str>) {
     let Some(orig_pkg) = old.and_then(|o| o.get("package")).and_then(Value::as_str).filter(|s| !s.is_empty()) else {
         return;
     };
@@ -2039,11 +2033,7 @@ mod tests {
             json!({"index": 1, "package": "com.android.intentresolver"}),
             json!({"index": 2, "package": null}),
         ];
-        let guard = ReplayGuard {
-            expected_package: "com.rebuild.app",
-            original_app_package: Some("com.orig.app"),
-            old_captures: &old_captures,
-        };
+        let guard = ReplayGuard { expected_package: "com.rebuild.app", original_app_package: Some("com.orig.app"), old_captures: &old_captures };
         assert_eq!(guard.expected_package_before(0), Some("com.rebuild.app"));
         assert_eq!(guard.expected_package_before(1), Some("com.android.intentresolver"));
         assert_eq!(guard.expected_package_before(2), None);

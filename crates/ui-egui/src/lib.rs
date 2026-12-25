@@ -2729,7 +2729,13 @@ impl CraftApp {
                         let id = self.next_consent;
                         self.next_consent += 1;
                         self.pending_consent.insert(id, (tool, params, Route::Chat { intro, cta }, detach));
-                        self.state.chat.push(ChatItem::Consent { call_id: format!("ui:{id}"), tool: consent_tool, title, explanation: e.message, answer: None });
+                        self.state.chat.push(ChatItem::Consent {
+                            call_id: format!("ui:{id}"),
+                            tool: consent_tool,
+                            title,
+                            explanation: e.message,
+                            answer: None,
+                        });
                         return;
                     }
                     Err(e) if clean_room::is_refusal(&e) => {

@@ -1020,7 +1020,10 @@ mod tests {
         let checks = d.path().join("checks");
         assert!(!was_our_disposable_install(&checks, "emulator-5554", "com.me.app", "abc123"));
         assert!(is_disposable_install(&checks, "emulator-5554", "com.me.app", Some("absent"), None));
-        assert!(!is_disposable_install(&checks, "emulator-5554", "com.me.app", Some("unknown"), None), "unverified probe must never grant disposable authority");
+        assert!(
+            !is_disposable_install(&checks, "emulator-5554", "com.me.app", Some("unknown"), None),
+            "unverified probe must never grant disposable authority"
+        );
         assert!(!is_disposable_install(&checks, "emulator-5554", "com.me.app", None, None), "missing pre-install state must never grant disposable authority");
         assert!(!is_disposable_install(&checks, "emulator-5554", "com.me.app", Some("present"), None));
         record_disposable_install(&checks, "emulator-5554", "com.me.app", "abc123");

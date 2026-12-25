@@ -1374,11 +1374,7 @@ pub(crate) fn probe_installed_apk(adb: &Adb, serial: &str, pkg: &str) -> Install
     };
     let stdout = list_out.stdout_text();
     let stderr = list_out.stderr_text();
-    if !list_out.success
-        || !stderr.trim().is_empty()
-        || stdout.contains("Error:")
-        || stdout.contains("Exception")
-    {
+    if !list_out.success || !stderr.trim().is_empty() || stdout.contains("Error:") || stdout.contains("Exception") {
         return InstalledApkState::Unknown;
     }
     let listed = stdout.lines().any(|l| l.trim().strip_prefix("package:").map(str::trim) == Some(pkg));
@@ -1802,7 +1798,8 @@ mod tests {
         let bad_sha = clear_disposable_app_data(&s.settings, "emulator-5554", "com.example.app", "not-a-sha", &crate::CancelToken::default()).unwrap_err();
         assert_eq!(bad_sha.code, ErrorCode::BadInput);
         // With an unusable adb stand-in, live digest probe returns Unknown and refuses to clear.
-        let unverified = clear_disposable_app_data(&s.settings, "emulator-5554", "com.example.app", &"a".repeat(64), &crate::CancelToken::default()).unwrap_err();
+        let unverified =
+            clear_disposable_app_data(&s.settings, "emulator-5554", "com.example.app", &"a".repeat(64), &crate::CancelToken::default()).unwrap_err();
         assert_eq!(unverified.code, ErrorCode::ProgramFailed);
         let e = Engine::new(s);
         let err = e
