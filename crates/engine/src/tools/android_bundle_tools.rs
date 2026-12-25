@@ -120,6 +120,9 @@ fn android_odex_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         }
         ArtFile::Oat { version, header_confirmed, header, settings, dex_list, embedded_dex, embedded_dex_truncated, warnings, .. } => {
             lims.extend(warnings.iter().take(20).map(|w| Limitation::new("oat_warning", w.clone())));
+            if !warnings.is_empty() {
+                coverage.status = CoverageStatus::Partial;
+            }
             if !*header_confirmed {
                 confidence = Confidence::Inferred;
                 coverage.status = CoverageStatus::Partial;
@@ -166,7 +169,7 @@ fn android_odex_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
             let dex_list_incomplete = header.as_ref().is_some_and(|h| dex_list.len() != h.dex_file_count as usize);
             let (page, mut cov) = page(dex_list, p.offset, p.limit.unwrap_or(DEX_PAGE));
             if !dex_list.is_empty() || dex_list_incomplete {
-                if !*header_confirmed || *embedded_dex_truncated || dex_list_incomplete {
+                if !*header_confirmed || *embedded_dex_truncated || dex_list_incomplete || !warnings.is_empty() {
                     cov.status = CoverageStatus::Partial;
                 }
                 coverage = cov;
@@ -822,6 +825,19 @@ mod tests {
         assert_eq!(r["coverage"]["next_offset"], 2);
         let s = r["summary"].as_str().unwrap();
         assert!(s.contains("arm64") && s.contains("speed-profile") && s.contains("3 DEX file(s) listed"), "{s}");
+        // A symbol-confirmed OAT with an unreadable/unterminated setting warning marks coverage
+        // partial even when its DEX list is complete.
+        let mut bad_kv = oat_file("275", 2, &dexes, &[("compiler-filter", "speed-profile")], 64);
+        let needle = b"speed-profile\0";
+        let pos = bad_kv.windows(needle.len()).position(|w| w == needle).expect("setting bytes in fixture");
+        bad_kv[pos + needle.len() - 1] = b'X';
+        let o_warn = d.path().join("warn.odex");
+        std::fs::write(&o_warn, &bad_kv).unwrap();
+        let r_warn = call(&engine(), ODEX_TOOL, json!({"path": o_warn, "offset": 0, "limit": 10}));
+        assert_eq!(r_warn["result"]["dex_list_total"].as_u64(), Some(3));
+        assert_eq!(r_warn["coverage"]["status"], "partial", "OAT read warning must keep coverage partial: {r_warn}");
+        let warn_codes: Vec<&str> = r_warn["limitations"].as_array().unwrap().iter().filter_map(|l| l["code"].as_str()).collect();
+        assert!(warn_codes.contains(&"oat_warning"), "{warn_codes:?}");
         // A layout known only from documentation says so.
         std::fs::write(&o, oat_file("225", 2, &dexes, &[], 64)).unwrap();
         let r = call(&engine(), ODEX_TOOL, json!({"path": o}));

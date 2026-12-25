@@ -142,27 +142,55 @@ fn recorded(step: &Step, secret: bool) -> Value {
 }
 
 /// What one capture saved, and anything it couldn't. When `suppress_picture` is true (after a
+fn tree_complete_package(tree: Option<&UiTree>) -> Option<&str> {
+    let t = tree.filter(|t| !t.incomplete && t.dropped == 0)?;
+    t.nodes.iter().map(|n| n.package.as_str()).find(|p| !p.is_empty())
+}
+
+/// Verify that a device-wide screenshot was taken while the exact same foreground package was on
+/// screen immediately before AND immediately after `screencap` (both UI dumps complete), so a
+/// transient foreground switch cannot attach another app's screenshot to a capture whose later UI
+/// tree matches the target package.
+fn screenshot_matches_trees(pre: Option<&UiTree>, post: Option<&UiTree>) -> bool {
+    match (tree_complete_package(pre), tree_complete_package(post)) {
+        (Some(before), Some(after)) => before == after,
+        _ => false,
+    }
+}
+
 /// secret text step), the screenshot is intentionally omitted so typed secrets are never saved in
 /// an unredacted PNG.
 fn capture(adb: &Adb, serial: &str, dir: &Path, index: usize, step: Value, suppress_picture: bool, tree_out: &mut Option<UiTree>) -> Result<Value, ToolError> {
     let stem = format!("step-{index:02}");
     let mut problems = Vec::new();
-    let picture = if suppress_picture {
-        None
+    let (pre_tree, pending_png) = if suppress_picture {
+        (None, None)
     } else {
-        match screencap(adb, serial) {
-            Ok(png) => {
-                let file = format!("{stem}.png");
-                write_atomic(&dir.join(&file), &png)?;
-                Some(file)
-            }
+        let pre = read_screen(adb, serial).ok();
+        let png = match screencap(adb, serial) {
+            Ok(bytes) => Some(bytes),
             Err(e) => {
                 problems.push(format!("picture: {}", e.message));
                 None
             }
-        }
+        };
+        (pre, png)
     };
-    let (controls, package, summary) = match read_screen(adb, serial) {
+    let post_tree = read_screen(adb, serial);
+    let picture = match pending_png {
+        Some(png) => {
+            if screenshot_matches_trees(pre_tree.as_ref(), post_tree.as_ref().ok()) {
+                let file = format!("{stem}.png");
+                write_atomic(&dir.join(&file), &png)?;
+                Some(file)
+            } else {
+                problems.push("picture: foreground app changed or could not be verified around screenshot".into());
+                None
+            }
+        }
+        None => None,
+    };
+    let (controls, package, summary) = match post_tree {
         Ok(tree) => {
             let file = format!("{stem}.json");
             let text = serde_json::to_vec_pretty(&tree).map_err(|e| ToolError::new(ErrorCode::Internal, e.to_string()))?;
@@ -2061,5 +2089,25 @@ mod tests {
         );
         assert_eq!(cmp_ext_ok["changed"], false);
         assert!(cmp_ext_ok.get("expected_package_mismatch").is_none());
+    }
+
+    #[test]
+    fn screenshot_requires_matching_complete_foreground_before_and_after() {
+        let mk = |pkg: &str, incomplete: bool, dropped: usize| {
+            let xml = format!(r#"<hierarchy rotation="0"><node class="android.view.View" package="{pkg}" bounds="[0,0][100,100]"/></hierarchy>"#);
+            let mut t = craft_anything_engines::android_ui::parse(&xml).unwrap();
+            t.incomplete = incomplete;
+            t.dropped = dropped;
+            t
+        };
+        let app = mk("com.me.rebuild", false, 0);
+        let other = mk("com.other.app", false, 0);
+        let partial = mk("com.me.rebuild", true, 0);
+        let dropped = mk("com.me.rebuild", false, 2);
+        assert!(screenshot_matches_trees(Some(&app), Some(&app)));
+        assert!(!screenshot_matches_trees(Some(&other), Some(&app)), "foreground switch across screencap must reject screenshot");
+        assert!(!screenshot_matches_trees(Some(&partial), Some(&app)), "incomplete pre-tree cannot verify screenshot foreground");
+        assert!(!screenshot_matches_trees(Some(&app), Some(&dropped)), "node-dropping post-tree cannot verify screenshot foreground");
+        assert!(!screenshot_matches_trees(None, Some(&app)));
     }
 }

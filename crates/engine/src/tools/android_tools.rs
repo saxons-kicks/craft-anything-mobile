@@ -187,6 +187,7 @@ fn android_frameworks_find(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
             ),
         ));
     }
+    let mut signals_incomplete = pkg.dex_sources_incomplete || pkg.base_scan_issue.is_some() || dexes.len() < pkg.dexes.len();
     let table_file = if pkg.module.is_some() { "resources.pb" } else { "resources.arsc" };
     let types: Vec<String> = match member(&pkg, table_file) {
         Some(Ok(b)) => {
@@ -198,12 +199,14 @@ fn android_frameworks_find(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
             match parsed {
                 Ok(t) => t.packages.iter().flat_map(|p| p.types.iter().filter(|t| t.entry_count > 0).map(|t| t.name.clone())).collect(),
                 Err(e) => {
+                    signals_incomplete = true;
                     lims.push(Limitation::new("resources_unreadable", format!("{table_file}: {e}")));
                     Vec::new()
                 }
             }
         }
         Some(Err(e)) => {
+            signals_incomplete = true;
             lims.push(Limitation::new("resources_unreadable", format!("{table_file}: {e}")));
             Vec::new()
         }
@@ -243,7 +246,7 @@ fn android_frameworks_find(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
     };
     let confidence = if f.found.iter().any(|x| x.strength == Strength::Strong) { Confidence::Observed } else { Confidence::Inferred };
     let mut cov = Coverage::complete(files.len() as u64);
-    if classes_truncated {
+    if classes_truncated || signals_incomplete {
         cov.status = CoverageStatus::Partial;
     }
     let b = ev(ctx, "android_frameworks_find", &pkg, json!({"path": p.path}))
@@ -435,6 +438,8 @@ struct Pkg {
     /// When base-APK discovery in a split set stopped early or hit unreadable candidates, carried
     /// into downstream missing-manifest/table/DEX errors.
     base_scan_issue: Option<String>,
+    /// True when at least one root DEX entry was skipped (size budget) or could not be decompressed.
+    dex_sources_incomplete: bool,
 }
 
 fn is_root_dex(name: &str) -> bool {
@@ -443,8 +448,17 @@ fn is_root_dex(name: &str) -> bool {
 
 fn load_pkg(ctx: &Ctx<'_>, path: Option<&str>, want_dex: bool) -> Result<Pkg, ToolError> {
     let input = static_input::load(ctx, path, MAX_APK)?;
-    let mut pkg =
-        Pkg { zip: None, dexes: Vec::new(), warnings: Vec::new(), input, module: None, scope: None, split_base_extracted: false, base_scan_issue: None };
+    let mut pkg = Pkg {
+        zip: None,
+        dexes: Vec::new(),
+        warnings: Vec::new(),
+        input,
+        module: None,
+        scope: None,
+        split_base_extracted: false,
+        base_scan_issue: None,
+        dex_sources_incomplete: false,
+    };
     if dex::is_dex(&pkg.input.bytes) {
         pkg.dexes.push((pkg.input.name.clone(), pkg.input.bytes.to_vec()));
         return Ok(pkg);
@@ -508,6 +522,7 @@ fn load_pkg(ctx: &Ctx<'_>, path: Option<&str>, want_dex: bool) -> Result<Pkg, To
         for e in names {
             ctx.cancel.check()?;
             if total.saturating_add(e.uncompressed_size) > MAX_DEX_TOTAL {
+                pkg.dex_sources_incomplete = true;
                 pkg.warnings.push(format!("{} skipped: the DEX size budget ({MAX_DEX_TOTAL} bytes) is used up", e.name));
                 continue;
             }
@@ -516,7 +531,10 @@ fn load_pkg(ctx: &Ctx<'_>, path: Option<&str>, want_dex: bool) -> Result<Pkg, To
                     total += b.len() as u64;
                     pkg.dexes.push((e.name.clone(), b));
                 }
-                Err(err) => pkg.warnings.push(format!("{}: {err}", e.name)),
+                Err(err) => {
+                    pkg.dex_sources_incomplete = true;
+                    pkg.warnings.push(format!("{}: {err}", e.name));
+                }
             }
         }
     }
@@ -1522,7 +1540,17 @@ fn android_resources_read(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     let input = static_input::load(ctx, p.path.as_deref(), MAX_APK)?;
     let is_arsc = input.bytes.get(..2) == Some(&[0x02, 0x00]);
     let pkg = if is_arsc {
-        Pkg { input, zip: None, dexes: Vec::new(), warnings: Vec::new(), module: None, scope: None, split_base_extracted: false, base_scan_issue: None }
+        Pkg {
+            input,
+            zip: None,
+            dexes: Vec::new(),
+            warnings: Vec::new(),
+            module: None,
+            scope: None,
+            split_base_extracted: false,
+            base_scan_issue: None,
+            dex_sources_incomplete: false,
+        }
     } else {
         load_pkg(ctx, p.path.as_deref(), false)?
     };
@@ -2308,6 +2336,22 @@ mod tests {
         let res = call(&e, "android_resources_read", json!({"path": good_path, "locale": "ja"}));
         let not_found_lim = res["limitations"].as_array().unwrap().iter().find(|l| l["code"] == "locales_not_found").unwrap();
         assert!(not_found_lim["message"].as_str().unwrap().contains("inspected base APK"), "{not_found_lim}");
+
+        // `android_frameworks_find` keeps complete coverage when all signal sources read cleanly,
+        // and marks coverage partial when DEX parsing or resource-table reading fails.
+        let ok_apk_path = craft_anything_testkit::temp_file("fw_ok.apk", &base_apk);
+        let fw_ok = call(&e, "android_frameworks_find", json!({"path": ok_apk_path}));
+        assert_eq!(fw_ok["coverage"]["status"], "complete");
+
+        let bad_dex_apk = zip_stored(&[("classes.dex", b"not-a-valid-dex")]);
+        let bad_dex_path = craft_anything_testkit::temp_file("fw_bad_dex.apk", &bad_dex_apk);
+        let fw_bad_dex = call(&e, "android_frameworks_find", json!({"path": bad_dex_path}));
+        assert_eq!(fw_bad_dex["coverage"]["status"], "partial", "unreadable DEX must mark framework coverage partial");
+
+        let bad_res_apk = zip_stored(&[("classes.dex", &dex_bytes), ("resources.arsc", b"corrupt-arsc")]);
+        let bad_res_path = craft_anything_testkit::temp_file("fw_bad_res.apk", &bad_res_apk);
+        let fw_bad_res = call(&e, "android_frameworks_find", json!({"path": bad_res_path}));
+        assert_eq!(fw_bad_res["coverage"]["status"], "partial", "unreadable resource table must mark framework coverage partial");
     }
 
     #[test]
