@@ -349,7 +349,7 @@ fn differences(changes: &[Value]) -> Vec<String> {
 }
 
 /// Sidecar under `checks/` tracking `(serial, package) -> apk_sha256` pairs that this workspace's
-/// `InstallCheck` itself installed cleanly, establishing authority to call `adb_app_clear_data`.
+/// `InstallCheck` itself installed cleanly, establishing authority for `ScreenCheck` to reset app data.
 const DISPOSABLE_INSTALLS_FILE: &str = ".disposable-installs.json";
 /// Maximum time `InstallCheck` waits for another run holding the same device serial's lock.
 const DEVICE_LOCK_WAIT: Duration = Duration::from_secs(15);
@@ -423,14 +423,29 @@ fn record_disposable_install(checks_dir: &Path, serial: &str, package: &str, sha
     }
 }
 
+/// Whether `ScreenCheck` may reset `(serial, package)` before replay:
+/// - `Some("absent")`: the package was verified absent on `serial` before `project_play` installed it.
+/// - `Some("present")`: the package was already installed, and its verified pre-install APK SHA-256
+///   matches the digest recorded by this workspace's own `InstallCheck`.
+/// - `Some("unknown")` or `None` (missing/unverified probe): never disposable.
+fn is_disposable_install(checks_dir: &Path, serial: &str, package: &str, pre_install_state: Option<&str>, pre_install_sha: Option<&str>) -> bool {
+    match pre_install_state {
+        Some("absent") => true,
+        Some("present") => pre_install_sha.is_some_and(|pre| was_our_disposable_install(checks_dir, serial, package, pre)),
+        _ => false,
+    }
+}
+
 /// The exact `(serial, package)` that [`InstallCheck`] installed and verified on screen, passed
-/// directly to [`ScreenCheck`] along with its exclusive device reservation and disposable-reset
-/// authority so `ScreenCheck` never resets another app's data or races another run on the device.
+/// directly to [`ScreenCheck`] along with its exclusive device reservation, disposable-reset
+/// authority, and installed APK digest so `ScreenCheck` never resets another app's data or races
+/// another run on the device.
 #[derive(Clone, Debug)]
 struct InstalledTarget {
     serial: String,
     package: String,
     disposable: bool,
+    installed_apk_sha256: Option<String>,
     _reservation: Arc<DeviceReservation>,
 }
 
@@ -526,20 +541,26 @@ impl Check for ScreenCheck {
         let Some(target) = self.installed.lock().unwrap_or_else(PoisonError::into_inner).take() else {
             return Ok(unknown("The screens weren't compared: the install check did not record which device and package were installed.".into()));
         };
-        let InstalledTarget { serial, package, disposable, _reservation } = target;
+        let InstalledTarget { serial, package, disposable, installed_apk_sha256, _reservation } = target;
         if !disposable {
             return Ok(unknown(format!(
-                "The screens weren't compared: {package} was already installed on {serial} before this check installed it, so clearing its app data was refused to avoid wiping existing data."
+                "The screens weren't compared: {package} was already installed on {serial} (or its pre-install state could not be verified), so clearing its app data was refused to avoid wiping existing data."
             )));
         }
+        let Some(expected_sha256) = installed_apk_sha256 else {
+            return Ok(unknown(format!(
+                "The screens weren't compared: InstallCheck did not record the installed APK digest for {package} on {serial}, so clearing its app data was refused."
+            )));
+        };
         let walk = cx.ws.capture_dir().join(ORIGINAL_WALK);
         // Validate walkthrough format, version, secrets, and step commands BEFORE mutating app
         // data on the device so an unreplayable walk never wipes the installed app's state.
         if let Err(e) = craft_anything_engine::tools::adb_walkthrough_tools::preflight_replay(&walk, &[], true) {
             return Ok(unknown(format!("The recorded walk couldn't be replayed on the rebuild: {}", e.message)));
         }
-        // Clear and stop ONLY the exact disposable installation that passed InstallCheck.
-        if let Err(e) = cx.call("adb_app_clear_data", json!({"serial": serial, "package": package})) {
+        // Clear and stop ONLY the exact disposable installation that passed InstallCheck,
+        // re-verifying its on-device APK SHA-256 before `pm clear`.
+        if let Err(e) = cx.clear_disposable_android_app(&serial, &package, &expected_sha256) {
             if matches!(e.code, ErrorCode::Cancelled | ErrorCode::TimedOut) {
                 return Err(e);
             }
@@ -715,7 +736,7 @@ impl Check for InstallCheck {
         // Install and start it as Play does. A virtual device is started without a window and left
         // running, so the person can try the app on it (Play then gives it a window).
         let played = cx.call("project_play", json!({"project": cx.ws.root.display().to_string(), "on": "android", "device": device, "no_window": true}));
-        let (serial, package, pre_install_sha, installed_sha) = match played {
+        let (serial, package, pre_install_state, pre_install_sha, installed_sha) = match played {
             Ok(out) => {
                 let v = out.to_json();
                 let Some(s) = v.pointer("/result/serial").and_then(Value::as_str).map(str::to_string) else {
@@ -724,9 +745,10 @@ impl Check for InstallCheck {
                 let Some(p) = v.pointer("/result/package").and_then(Value::as_str).map(str::to_string) else {
                     return Ok(unknown("project_play succeeded without reporting which package it launched.".into()));
                 };
+                let pre_state = v.pointer("/result/pre_install_state").and_then(Value::as_str).map(str::to_string);
                 let pre = v.pointer("/result/pre_install_apk_sha256").and_then(Value::as_str).map(str::to_string);
                 let post = v.pointer("/result/installed_apk_sha256").and_then(Value::as_str).map(str::to_string);
-                (s, p, pre, post)
+                (s, p, pre_state, pre, post)
             }
             Err(e) if matches!(e.code, ErrorCode::Cancelled | ErrorCode::TimedOut) => return Err(e),
             Err(e) => {
@@ -753,12 +775,10 @@ impl Check for InstallCheck {
                 None => return Ok(unknown(format!("The build wasn't verified on {serial}: another check or run is using that device right now."))),
             },
         };
-        // Only grant `ScreenCheck` authority to call `adb_app_clear_data` when this package was
-        // absent before `project_play` OR already matched an APK digest installed by this workspace.
-        let disposable = match pre_install_sha.as_deref() {
-            None => true,
-            Some(pre) => was_our_disposable_install(&cx.ws.checks_dir(), &serial, &package, pre),
-        };
+        // Only grant `ScreenCheck` authority to reset app data when `project_play` verified the
+        // package was absent before install OR verified its pre-install APK digest matches one
+        // installed by this workspace. An `"unknown"`/missing pre-install probe never authorizes reset.
+        let disposable = is_disposable_install(&cx.ws.checks_dir(), &serial, &package, pre_install_state.as_deref(), pre_install_sha.as_deref());
         if disposable && let Some(sha) = installed_sha.as_deref() {
             record_disposable_install(&cx.ws.checks_dir(), &serial, &package, sha);
         }
@@ -786,8 +806,13 @@ impl Check for InstallCheck {
             InstallScreen::NotUp(pkgs) => (false, pkgs),
         };
         if up {
-            *self.installed.lock().unwrap_or_else(PoisonError::into_inner) =
-                Some(InstalledTarget { serial: serial.clone(), package: package.clone(), disposable, _reservation: reservation });
+            *self.installed.lock().unwrap_or_else(PoisonError::into_inner) = Some(InstalledTarget {
+                serial: serial.clone(),
+                package: package.clone(),
+                disposable,
+                installed_apk_sha256: installed_sha,
+                _reservation: reservation,
+            });
         }
         claims.push(Claim::new(
             "The app is still on screen after it starts",
@@ -994,8 +1019,14 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let checks = d.path().join("checks");
         assert!(!was_our_disposable_install(&checks, "emulator-5554", "com.me.app", "abc123"));
+        assert!(is_disposable_install(&checks, "emulator-5554", "com.me.app", Some("absent"), None));
+        assert!(!is_disposable_install(&checks, "emulator-5554", "com.me.app", Some("unknown"), None), "unverified probe must never grant disposable authority");
+        assert!(!is_disposable_install(&checks, "emulator-5554", "com.me.app", None, None), "missing pre-install state must never grant disposable authority");
+        assert!(!is_disposable_install(&checks, "emulator-5554", "com.me.app", Some("present"), None));
         record_disposable_install(&checks, "emulator-5554", "com.me.app", "abc123");
         assert!(was_our_disposable_install(&checks, "emulator-5554", "com.me.app", "abc123"));
+        assert!(is_disposable_install(&checks, "emulator-5554", "com.me.app", Some("present"), Some("abc123")));
+        assert!(!is_disposable_install(&checks, "emulator-5554", "com.me.app", Some("present"), Some("different")));
         assert!(!was_our_disposable_install(&checks, "emulator-5554", "com.me.app", "different"));
 
         let locks = d.path().join("locks");

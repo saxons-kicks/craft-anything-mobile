@@ -295,6 +295,33 @@ impl CheckCx<'_> {
         }
     }
 
+    /// Reset app data for the exact disposable Android APK installed by [`InstallCheck`],
+    /// re-verifying its on-device APK SHA-256 before `pm clear`. Not exposed as a general engine
+    /// or MCP tool.
+    pub fn clear_disposable_android_app(&self, serial: &str, package: &str, expected_apk_sha256: &str) -> Result<(), ToolError> {
+        self.worker.stop.check()?;
+        within_limit(self.until, Instant::now())?;
+        let (call_cancel, _guard) = match self.until {
+            Some(until) => {
+                let (c, g) = DeadlineCancelGuard::start(self.worker.stop.clone(), until);
+                (c, Some(g))
+            }
+            None => (self.worker.stop.clone(), None),
+        };
+        let settings = self.worker.engine.session().settings.clone();
+        let result = craft_anything_engine::tools::adb_tools::clear_disposable_app_data(&settings, serial, package, expected_apk_sha256, &call_cancel);
+        drop(_guard);
+        match result {
+            Err(e) if e.code == craft_anything_evidence::ErrorCode::Cancelled && !self.worker.stop.is_cancelled() && self.until.is_some_and(|u| Instant::now() >= u) => {
+                Err(ToolError::new(craft_anything_evidence::ErrorCode::TimedOut, "The check ran past its time limit, so it was stopped."))
+            }
+            Ok(()) if !self.worker.stop.is_cancelled() && self.until.is_some_and(|u| Instant::now() >= u) => {
+                Err(ToolError::new(craft_anything_evidence::ErrorCode::TimedOut, "The check ran past its time limit, so it was stopped."))
+            }
+            other => other,
+        }
+    }
+
     /// Serve a folder on loopback as the run's preview; returns its address.
     pub fn serve_preview(&self, dir: &Path) -> Result<String, ToolError> {
         let server = serve_dir(dir).map_err(|e| ToolError::io(dir.display(), e))?;
@@ -362,7 +389,7 @@ impl StudyCx<'_> {
     /// independent of `self.worker.stop` so cleanup can still run after the user pauses the run.
     pub fn call_cleanup(&self, tool: &str, params: Value, timeout: Duration) -> Result<ToolOutput, ToolError> {
         let (cleanup_cancel, _guard) = DeadlineCancelGuard::start(CancelToken::default(), Instant::now() + timeout);
-        self.worker.call_with_cancel(tool, params, cleanup_cancel)
+        self.worker.call_cleanup(tool, params, cleanup_cancel)
     }
 
     /// Say a line in the feed, as one of the study's steps.
@@ -619,5 +646,24 @@ mod deadline_tests {
         assert!(!child2.is_cancelled());
         parent2.cancel();
         assert!(wait_until(Duration::from_secs(2), || child2.is_cancelled()), "cancelling parent pause token must cancel child token");
+    }
+
+    #[test]
+    fn study_call_cleanup_runs_after_parent_stop_is_cancelled() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(d.path(), "CleanupTest", "An Android app", TargetRef::None).unwrap();
+        let w = crate::rebuild::tests::check_worker(&ws, false);
+        w.stop.cancel();
+        let cx = StudyCx { worker: &w, ws: &mut ws, target: d.path(), deep: false, runtime_study: true };
+        let err = cx.call("core_session_show", serde_json::json!({})).unwrap_err();
+        assert_eq!(err.code, craft_anything_evidence::ErrorCode::Cancelled, "regular calls stop once worker.stop is cancelled");
+        assert!(
+            cx.call_cleanup("core_session_show", serde_json::json!({}), Duration::from_secs(5)).is_ok(),
+            "cleanup calls must still run after worker.stop is cancelled"
+        );
+        let expired = CancelToken::default();
+        expired.cancel();
+        let err = w.call_cleanup("core_session_show", serde_json::json!({}), expired).unwrap_err();
+        assert_eq!(err.code, craft_anything_evidence::ErrorCode::Cancelled, "cleanup calls still respect their own cancel token");
     }
 }

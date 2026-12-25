@@ -299,17 +299,6 @@ pub fn specs() -> Vec<ToolSpec> {
             schema_of::<PackageParams>,
             adb_app_force_stop,
         ),
-        spec(
-            "adb_app_clear_data",
-            "Clear an app's data",
-            "Clear a package's saved data with `pm clear` (which also stops it). Discards app data and changes the device.",
-            "Reset an app on the phone by erasing its saved data.",
-            Adb,
-            device_write | Effects::MAY_DISCARD_DATA,
-            eng,
-            schema_of::<PackageParams>,
-            adb_app_clear_data,
-        ),
     ]
 }
 
@@ -1330,6 +1319,72 @@ fn list_third_party_packages(adb: &Adb, serial: &str) -> Option<std::collections
     Some(out.stdout_text().lines().filter_map(|l| l.trim().strip_prefix("package:").map(str::trim)).filter(|p| !p.is_empty()).map(str::to_string).collect())
 }
 
+/// Result of probing whether `pkg` is currently installed on a device and reading its base
+/// APK SHA-256. Distinguishes confirmed absence from a transient probe failure so callers
+/// never treat an unreadable/busy device as "package was absent".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InstalledApkState {
+    Absent,
+    Present { sha256: String },
+    Unknown,
+}
+
+impl InstalledApkState {
+    pub(crate) fn as_str(&self) -> &'static str {
+        match self {
+            Self::Absent => "absent",
+            Self::Present { .. } => "present",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub(crate) fn sha256(&self) -> Option<&str> {
+        match self {
+            Self::Present { sha256 } => Some(sha256.as_str()),
+            Self::Absent | Self::Unknown => None,
+        }
+    }
+}
+
+/// Probe whether `pkg` is installed on `serial` and, when installed, hash its base APK.
+/// Returns [`InstalledApkState::Absent`] ONLY when `pm list packages` succeeds cleanly and
+/// confirms `package:<pkg>` is not present; any transient shell error yields [`InstalledApkState::Unknown`].
+pub(crate) fn probe_installed_apk(adb: &Adb, serial: &str, pkg: &str) -> InstalledApkState {
+    let Ok(pkg) = adb::validate_package(pkg) else {
+        return InstalledApkState::Unknown;
+    };
+    let Ok(path_out) = adb.shell(serial, &format!("pm path {pkg}")) else {
+        return InstalledApkState::Unknown;
+    };
+    if path_out.success
+        && let Some(dev_apk) = parse_pm_path_apk(&path_out.stdout_text())
+    {
+        let Ok(sum_out) = adb.shell(serial, &format!("sha256sum {dev_apk}")) else {
+            return InstalledApkState::Unknown;
+        };
+        if sum_out.success
+            && let Some(sha256) = parse_sha256sum_hex(&sum_out.stdout_text())
+        {
+            return InstalledApkState::Present { sha256 };
+        }
+        return InstalledApkState::Unknown;
+    }
+    let Ok(list_out) = adb.shell(serial, &format!("pm list packages {pkg}")) else {
+        return InstalledApkState::Unknown;
+    };
+    let stdout = list_out.stdout_text();
+    let stderr = list_out.stderr_text();
+    if !list_out.success
+        || !stderr.trim().is_empty()
+        || stdout.contains("Error:")
+        || stdout.contains("Exception")
+    {
+        return InstalledApkState::Unknown;
+    }
+    let listed = stdout.lines().any(|l| l.trim().strip_prefix("package:").map(str::trim) == Some(pkg));
+    if listed { InstalledApkState::Unknown } else { InstalledApkState::Absent }
+}
+
 /// SHA-256 of the base APK currently installed for `pkg` on `serial`, or `None` when not
 /// installed or when the device cannot verify it.
 pub(crate) fn installed_apk_sha256(adb: &Adb, serial: &str, pkg: &str) -> Option<String> {
@@ -1567,19 +1622,48 @@ fn adb_app_force_stop(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     done(e)
 }
 
-fn adb_app_clear_data(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
-    let p: PackageParams = parse_params(params)?;
-    let serial = serial_of(&p.serial)?;
-    let package = adb::validate_package(&p.package)?;
-    let adb = adb_for(ctx)?;
-    clear_data(&adb, serial, package)?;
-    let e = dev_ev(ctx, "adb_app_clear_data", serial, json!({"serial": serial, "package": package}))
-        .result(json!({"package": package, "cleared": true}))
-        .summary(format!("Cleared data and stopped {package}."))
-        .limitation(Limitation::new("device_changed", "This erased the app's saved data and stopped it on the device."))
-        .coverage(Coverage::complete(1))
-        .build()?;
-    done(e)
+/// Internal reset helper used exclusively by `ScreenCheck` to clear app data of a disposable
+/// rebuild APK before replaying a walkthrough. Not exposed as a general engine/MCP tool: callers
+/// must supply the exact 64-hex-character SHA-256 digest of the disposable APK, which is
+/// re-verified live on `serial` immediately before `pm clear` runs.
+pub fn clear_disposable_app_data(
+    settings: &crate::Settings,
+    serial: &str,
+    package: &str,
+    expected_apk_sha256: &str,
+    cancel: &crate::CancelToken,
+) -> Result<(), ToolError> {
+    let serial = serial_of(serial)?;
+    let package = adb::validate_package(package)?;
+    if expected_apk_sha256.len() != 64 || !expected_apk_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ToolError::invalid("expected_apk_sha256 must be a 64-character hex SHA-256 digest."));
+    }
+    cancel.check()?;
+    let path = settings.engine_path("adb").ok_or_else(|| {
+        let (reason, remediation) = settings.engine_not_found("adb");
+        ToolError::new(ErrorCode::EngineMissing, reason).with_remediation(remediation)
+    })?;
+    let c = cancel.clone();
+    let adb = Adb::new(path).cancel(Arc::new(move || c.is_cancelled()));
+    match probe_installed_apk(&adb, serial, package) {
+        InstalledApkState::Present { sha256 } if sha256.eq_ignore_ascii_case(expected_apk_sha256) => {}
+        InstalledApkState::Present { .. } => {
+            return Err(ToolError::new(
+                ErrorCode::NotSupported,
+                format!("{package} on {serial} no longer matches the disposable APK installed by this check; refusing to clear its app data."),
+            ));
+        }
+        InstalledApkState::Absent => {
+            return Err(ToolError::new(ErrorCode::NotFound, format!("{package} is no longer installed on {serial}; cannot clear its app data.")));
+        }
+        InstalledApkState::Unknown => {
+            return Err(ToolError::new(
+                ErrorCode::ProgramFailed,
+                format!("Could not verify the installed APK digest of {package} on {serial}; refusing to clear its app data."),
+            ));
+        }
+    }
+    clear_data(&adb, serial, package)
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1700,13 +1784,11 @@ mod tests {
     }
 
     #[test]
-    fn clear_data_is_a_separate_destructive_tool_and_requires_zero_exit() {
+    fn clear_data_is_internal_digest_verified_and_requires_zero_exit() {
         let reg = crate::Registry::with_all_tools();
         let stop = reg.get("adb_app_force_stop").unwrap();
-        let clear = reg.get("adb_app_clear_data").unwrap();
         assert!(!stop.effects.contains(Effects::MAY_DISCARD_DATA));
-        assert!(clear.effects.contains(Effects::MAY_DISCARD_DATA));
-        assert!(clear.effects.needs_consent());
+        assert!(reg.get("adb_app_clear_data").is_none(), "pm clear must not be exposed as a general unrestricted tool");
         assert!(pm_clear_succeeded(true, "Success\n"));
         assert!(!pm_clear_succeeded(false, "Success\n"));
         assert!(!pm_clear_succeeded(true, "Failed\n"));
@@ -1716,6 +1798,12 @@ mod tests {
         std::fs::write(&adb, b"stand-in").unwrap();
         let mut s = crate::testing::session();
         s.settings.engines.tools.adb = Some(adb);
+        // Digest validation runs before touching any device.
+        let bad_sha = clear_disposable_app_data(&s.settings, "emulator-5554", "com.example.app", "not-a-sha", &crate::CancelToken::default()).unwrap_err();
+        assert_eq!(bad_sha.code, ErrorCode::BadInput);
+        // With an unusable adb stand-in, live digest probe returns Unknown and refuses to clear.
+        let unverified = clear_disposable_app_data(&s.settings, "emulator-5554", "com.example.app", &"a".repeat(64), &crate::CancelToken::default()).unwrap_err();
+        assert_eq!(unverified.code, ErrorCode::ProgramFailed);
         let e = Engine::new(s);
         let err = e
             .call(

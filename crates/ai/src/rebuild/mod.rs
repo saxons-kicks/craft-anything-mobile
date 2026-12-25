@@ -934,6 +934,17 @@ impl Worker {
     pub(super) fn call_with_cancel(&self, tool: &str, params: Value, cancel: CancelToken) -> Result<ToolOutput, ToolError> {
         self.stop.check()?;
         cancel.check()?;
+        self.dispatch_tool(tool, params, cancel)
+    }
+
+    /// Run a short, bounded cleanup tool using ONLY `cancel` (ignoring `self.stop`) so cleanup
+    /// can still stop a target app after the person pauses or cancels the run.
+    pub(super) fn call_cleanup(&self, tool: &str, params: Value, cancel: CancelToken) -> Result<ToolOutput, ToolError> {
+        cancel.check()?;
+        self.dispatch_tool(tool, params, cancel)
+    }
+
+    fn dispatch_tool(&self, tool: &str, params: Value, cancel: CancelToken) -> Result<ToolOutput, ToolError> {
         // The person started this run for this target, which is the consent for opening it.
         let opts = CallOptions::new(Caller::Ui).with_consent(craft_anything_engine::Consent::Granted).with_cancel(cancel);
         // Said as it happens, so a long step shows what it's doing and the feed counts it.

@@ -152,7 +152,6 @@ pub const TOOLS: &[&str] = &[
     "adb_app_remove",
     "adb_app_launch",
     "adb_app_force_stop",
-    "adb_app_clear_data",
 ];
 
 /// Whether `id` runs in Clean room.

@@ -679,7 +679,7 @@ pub fn lock_walkthrough_path_cancellable(dir: &Path, cancel: &craft_anything_pla
 }
 
 /// Validate that a walkthrough folder or manifest can be replayed with `secrets` and
-/// `allow_incomplete` before touching any device (e.g. before `adb_app_clear_data`).
+/// `allow_incomplete` before touching any device (e.g. before `clear_disposable_app_data`).
 pub fn preflight_replay(walkthrough: &Path, secrets: &[String], allow_incomplete: bool) -> Result<(), ToolError> {
     if !walkthrough.is_absolute() {
         return Err(ToolError::invalid("walkthrough must be an absolute path."));

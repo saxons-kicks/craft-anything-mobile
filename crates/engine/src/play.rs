@@ -201,7 +201,9 @@ impl Player for Android {
         };
 
         let adb = adb_tools::adb_for(ctx)?;
-        let pre_install_apk_sha256 = adb_tools::installed_apk_sha256(&adb, &serial, &package);
+        let pre_install = adb_tools::probe_installed_apk(&adb, &serial, &package);
+        let pre_install_state = pre_install.as_str();
+        let pre_install_apk_sha256 = pre_install.sha256().map(str::to_string);
         let installed_apk_sha256 = staged.sha256.clone();
         ctx.report(None, format!("Installing {package} on {serial}…"));
         let installed = adb_tools::install_apk(&adb, &serial, &staged.path, true)?;
@@ -217,6 +219,7 @@ impl Player for Android {
             "no_window": req.no_window,
             "package": package,
             "apk": apk.display().to_string(),
+            "pre_install_state": pre_install_state,
             "pre_install_apk_sha256": pre_install_apk_sha256,
             "installed_apk_sha256": installed_apk_sha256,
             "installed": true,
