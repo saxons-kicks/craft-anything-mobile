@@ -73,6 +73,9 @@ fn android_odex_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     let summary = match &file {
         ArtFile::Vdex { version, dex_files, embedded_dex, embedded_dex_known, embedded_dex_truncated, warnings, .. } => {
             lims.extend(warnings.iter().take(20).map(|w| Limitation::new("vdex_warning", w.clone())));
+            if !warnings.is_empty() {
+                coverage.status = CoverageStatus::Partial;
+            }
             if *embedded_dex_known && *embedded_dex == 0 {
                 lims.push(Limitation::new(
                     "no_bytecode_inside",
@@ -773,8 +776,20 @@ mod tests {
         std::fs::write(&v, &vdex).unwrap();
         let r = call(&engine(), ODEX_TOOL, json!({"path": v}));
         assert_eq!((r["result"]["kind"].as_str(), r["result"]["dex_files"].as_u64()), (Some("vdex"), Some(1)));
+        assert_eq!(r["coverage"]["status"], "complete");
         let codes: Vec<&str> = r["limitations"].as_array().unwrap().iter().filter_map(|l| l["code"].as_str()).collect();
         assert!(codes.contains(&"no_bytecode_inside"), "{codes:?}");
+        // An advertised checksums section running past EOF leaves dex_files unknown and marks
+        // coverage partial even when no DEX section was listed (`embedded_dex_known` stays true).
+        let v_oob = d.path().join("oob.vdex");
+        let mut oob = b"vdex027\0".to_vec();
+        oob.extend(1u32.to_le_bytes());
+        oob.extend([0, 0, 0, 0, 100, 0, 0, 0, 4, 0, 0, 0]);
+        std::fs::write(&v_oob, &oob).unwrap();
+        let r_oob = call(&engine(), ODEX_TOOL, json!({"path": v_oob}));
+        assert_eq!(r_oob["coverage"]["status"], "partial", "unreadable VDEX section must mark coverage partial: {r_oob}");
+        assert!(r_oob["result"]["dex_files"].is_null());
+        assert_eq!(r_oob["result"]["embedded_dex_known"], true);
         let o = d.path().join("base.odex");
         std::fs::write(&o, [b"\x7fELF".as_slice(), &[0; 12], b"oat\n238\0compiler-filter\0verify\0"].concat()).unwrap();
         let r = call(&engine(), ODEX_TOOL, json!({"path": o}));

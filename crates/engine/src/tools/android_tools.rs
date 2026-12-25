@@ -172,12 +172,21 @@ fn android_frameworks_find(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
                 .collect()
         })
         .unwrap_or_default();
-    // Read type descriptors from each DEX's type ID table (not the raw string pool) so string
-    // literals that resemble class descriptors cannot fabricate framework signals.
-    let classes: Vec<String> =
-        dexes.iter().flat_map(|(_, d)| (0..d.header.type_ids).map(|i| d.type_desc(i))).filter(|s| s.starts_with('L') && s.ends_with(';')).collect();
+    // Read deduplicated type descriptors from each DEX's type ID table (not the raw string pool)
+    // within a fixed byte and iteration budget so untrusted DEX files cannot trigger CWE-400 OOM.
+    let (classes, classes_truncated) = collect_class_descriptors(&dexes, MAX_CLASS_DESCRIPTOR_BYTES, MAX_CLASS_TYPE_IDS);
     // Resource types with entries, from the resource table (file paths may be shortened).
     let mut lims = warn_lims(&warnings);
+    if classes_truncated {
+        lims.push(Limitation::new(
+            "class_descriptors_capped",
+            format!(
+                "Stopped collecting DEX class descriptors after reaching the {} MiB / {} type-ID budget; framework detection may be incomplete.",
+                MAX_CLASS_DESCRIPTOR_BYTES / (1024 * 1024),
+                MAX_CLASS_TYPE_IDS
+            ),
+        ));
+    }
     let table_file = if pkg.module.is_some() { "resources.pb" } else { "resources.arsc" };
     let types: Vec<String> = match member(&pkg, table_file) {
         Some(Ok(b)) => {
@@ -233,13 +242,47 @@ fn android_frameworks_find(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
         None => format!("{}: no framework clearly draws the screens; found {}.", pkg.input.name, f.found.iter().map(|x| x.name).collect::<Vec<_>>().join(", ")),
     };
     let confidence = if f.found.iter().any(|x| x.strength == Strength::Strong) { Confidence::Observed } else { Confidence::Inferred };
+    let mut cov = Coverage::complete(files.len() as u64);
+    if classes_truncated {
+        cov.status = CoverageStatus::Partial;
+    }
     let b = ev(ctx, "android_frameworks_find", &pkg, json!({"path": p.path}))
         .result(json!({"primary": f.primary, "found": f.found, "files_read": files.len(), "class_names_read": classes.len()}))
         .summary(summary)
         .confidence(confidence)
         .limitations(lims)
-        .coverage(Coverage::complete(files.len() as u64));
+        .coverage(cov);
     Ok(ToolOutput::evidence(b.build()?))
+}
+
+/// Cap on total retained bytes of unique DEX class descriptors in `android_frameworks_find`.
+const MAX_CLASS_DESCRIPTOR_BYTES: usize = 32 * 1024 * 1024;
+/// Cap on total `type_ids` entries scanned across all DEX files in `android_frameworks_find`.
+const MAX_CLASS_TYPE_IDS: usize = 2_000_000;
+
+/// Collect deduplicated `L...;` type descriptors across `dexes` within `max_bytes` and `max_ids`.
+fn collect_class_descriptors(dexes: &[(&str, dex::Dex<'_>)], max_bytes: usize, max_ids: usize) -> (BTreeSet<String>, bool) {
+    let mut classes = BTreeSet::new();
+    let mut bytes = 0usize;
+    let mut scanned = 0usize;
+    for (_, d) in dexes {
+        for i in 0..d.header.type_ids {
+            if scanned >= max_ids {
+                return (classes, true);
+            }
+            scanned += 1;
+            let s = d.type_desc(i);
+            if !(s.starts_with('L') && s.ends_with(';')) || classes.contains(&s) {
+                continue;
+            }
+            if bytes.saturating_add(s.len()) > max_bytes {
+                return (classes, true);
+            }
+            bytes = bytes.saturating_add(s.len());
+            classes.insert(s);
+        }
+    }
+    (classes, false)
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -569,22 +612,14 @@ fn base_of_set_with_budget(bytes: &[u8], z: &zip::ZipArchive, cancel: &crate::Ca
             unreadable += 1;
             continue;
         }
-        let mut saw_manifest = false;
-        let mut is_split = false;
-        for n in &doc.nodes {
-            if let axml::Node::Start { name, attributes, .. } = n
-                && name == "manifest"
-            {
-                saw_manifest = true;
-                if attributes.iter().any(|a| a.name == "split" && !a.value.is_empty()) {
-                    is_split = true;
-                }
-            }
-        }
-        if !saw_manifest {
+        if require_manifest_root(&doc).is_err() {
             unreadable += 1;
             continue;
         }
+        let is_split = doc.nodes.iter().any(|n| {
+            matches!(n, axml::Node::Start { depth: 0, name, attributes, .. }
+                if name == "manifest" && attributes.iter().any(|a| a.name == "split" && !a.value.is_empty()))
+        });
         if !is_split {
             return Ok(SetBase::Found(e.name.clone(), inner));
         }
@@ -1339,7 +1374,7 @@ fn android_method_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
                 let _ = std::fs::remove_file(&self.0);
             }
         }
-        let staged_apk = if pkg.split_base_extracted && !pkg.input.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("apk")) {
+        let staged_apk = if pkg.split_base_extracted {
             use std::io::Write as _;
             use std::sync::atomic::{AtomicU64, Ordering};
             static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -2235,6 +2270,31 @@ mod tests {
         let z_bad = zip::parse(&bad_set, 1000).unwrap();
         let inc = base_of_set_with_budget(&bad_set, &z_bad, &crate::CancelToken::default(), MAX_APK).unwrap();
         assert!(matches!(inc, SetBase::Incomplete { unreadable: 1, total: 1 }), "{inc:?}");
+
+        // Candidate with a nested `<manifest>` inside `<resources>` must be rejected by
+        // `require_manifest_root` so discovery continues to a later valid base APK.
+        let nested_manifest_xml = fx::axml(&[
+            fx::AxNode::Start("resources", vec![]),
+            fx::AxNode::Start("manifest", vec![]),
+            fx::AxNode::End("manifest"),
+            fx::AxNode::End("resources"),
+        ]);
+        let fake_base_apk = zip_stored(&[("AndroidManifest.xml", &nested_manifest_xml)]);
+        let nested_set = zip_stored(&[("splits/base.apk", &fake_base_apk), ("splits/real.apk", &base_apk)]);
+        let z_nested = zip::parse(&nested_set, 1000).unwrap();
+        let found_real = base_of_set_with_budget(&nested_set, &z_nested, &crate::CancelToken::default(), MAX_APK).unwrap();
+        assert!(matches!(found_real, SetBase::Found(ref name, _) if name == "splits/real.apk"), "{found_real:?}");
+
+        // DEX class descriptor collection deduplicates and stops at its byte/iteration budget.
+        let z_base = zip::parse(&base_apk, 1000).unwrap();
+        let dex_entry = z_base.entries.iter().find(|e| e.name == "classes.dex").unwrap();
+        let dex_bytes = zip::read_entry(&base_apk, dex_entry, MAX_APK).unwrap();
+        let d = craft_anything_formats::dex::parse(&dex_bytes).unwrap();
+        let (all, cut_all) = super::collect_class_descriptors(&[("classes.dex", d)], super::MAX_CLASS_DESCRIPTOR_BYTES, super::MAX_CLASS_TYPE_IDS);
+        assert!(!cut_all && !all.is_empty());
+        let d2 = craft_anything_formats::dex::parse(&dex_bytes).unwrap();
+        let (capped, cut_bytes) = super::collect_class_descriptors(&[("classes.dex", d2)], 1, super::MAX_CLASS_TYPE_IDS);
+        assert!(cut_bytes && capped.is_empty(), "tiny byte budget must stop collection");
 
         // Incomplete base scan carries its reason into downstream missing-manifest errors.
         let bad_path = craft_anything_testkit::temp_file("bad_set.apks", &bad_set);
