@@ -439,8 +439,10 @@ where
     }
 }
 
-/// Optional replay foreground-package guard: before sending any shell input for a step that was
-/// recorded inside the original app, verify the live foreground package is still `expected_package`.
+/// Optional replay foreground-package guard: before sending any shell input, verify the live
+/// foreground screen (re-read freshly right before dispatch) matches the expected package for
+/// that step — `expected_package` for steps recorded inside the original app, or the recorded
+/// external package for steps recorded outside it.
 struct ReplayGuard<'a> {
     expected_package: &'a str,
     original_app_package: Option<&'a str>,
@@ -448,15 +450,43 @@ struct ReplayGuard<'a> {
 }
 
 impl ReplayGuard<'_> {
-    /// Whether the original recording was inside its app right before 0-based `step_index`.
-    fn expects_app_before_step(&self, step_index: usize) -> bool {
-        let Some(orig_app) = self.original_app_package else {
-            return true;
-        };
-        match self.old_captures.get(step_index).and_then(|c| c.get("package")).and_then(Value::as_str) {
-            Some(pkg) => pkg == orig_app,
-            None => true,
+    /// Expected foreground package right before dispatching a shell step from `capture_idx`, or
+    /// `None` if the original capture had no readable package to verify against.
+    fn expected_package_before(&self, capture_idx: usize) -> Option<&str> {
+        let orig_pkg = self.old_captures.get(capture_idx)?.get("package").and_then(Value::as_str).filter(|s| !s.is_empty())?;
+        match self.original_app_package {
+            Some(orig_app) if orig_pkg == orig_app => Some(self.expected_package),
+            Some(_) => Some(orig_pkg),
+            None => Some(self.expected_package),
         }
+    }
+}
+
+/// Apply cross-app / external-app package expectations to a replay comparison result so any
+/// capture whose live foreground package disagrees with the expected app (either `expected_package`
+/// for in-app captures or the recorded external package for out-of-app captures) is marked changed.
+fn apply_replay_package_expectation(
+    cmp: &mut Value,
+    old: Option<&Value>,
+    new: &Value,
+    expected_package: &str,
+    original_app_package: Option<&str>,
+) {
+    let Some(orig_pkg) = old.and_then(|o| o.get("package")).and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let expected = match original_app_package {
+        Some(orig_app) if orig_pkg == orig_app => expected_package,
+        Some(_) => orig_pkg,
+        None => expected_package,
+    };
+    let new_pkg = new.get("package").and_then(Value::as_str);
+    if new_pkg != Some(expected)
+        && let Value::Object(map) = cmp
+    {
+        map.insert("changed".into(), json!(true));
+        map.insert("same_app".into(), json!(false));
+        map.insert("expected_package_mismatch".into(), json!(true));
     }
 }
 
@@ -546,22 +576,34 @@ fn walk(
                         }
                     }
                 }
-                if let Some(guard) = replay_guard
-                    && guard.expects_app_before_step(captures.len().saturating_sub(1))
-                {
-                    let live = match &tree {
-                        Some(t) if !t.incomplete => Some(t.clone()),
-                        _ => read_screen(adb, serial).ok(),
-                    };
-                    let live_pkg = live.as_ref().and_then(|t| t.nodes.iter().map(|n| n.package.as_str()).find(|s| !s.is_empty()));
-                    if live_pkg != Some(guard.expected_package) {
-                        let shown = live_pkg.unwrap_or("an unknown screen");
+                if let Some(guard) = replay_guard {
+                    let capture_idx = captures.len().saturating_sub(1);
+                    let Some(expected_pkg) = guard.expected_package_before(capture_idx) else {
                         stopped = Some(json!({
                             "before_step": i.saturating_add(1),
-                            "reason": format!("expected {} on screen before step {}, but found {shown}", guard.expected_package, i.saturating_add(1)),
+                            "reason": format!("could not determine which app should be on screen before step {}", i.saturating_add(1)),
+                        }));
+                        break;
+                    };
+                    // Always re-read the live screen right before guarded shell dispatch (never
+                    // reuse an earlier capture tree across a pause or asynchronous app transition).
+                    let fresh = read_screen(adb, serial).ok();
+                    let live_pkg = fresh
+                        .as_ref()
+                        .filter(|t| !t.incomplete && t.dropped == 0)
+                        .and_then(|t| t.nodes.iter().map(|n| n.package.as_str()).find(|s| !s.is_empty()));
+                    if live_pkg != Some(expected_pkg) {
+                        let shown = match &fresh {
+                            Some(t) if t.incomplete || t.dropped > 0 => "an incomplete screen dump",
+                            _ => live_pkg.unwrap_or("an unknown screen"),
+                        };
+                        stopped = Some(json!({
+                            "before_step": i.saturating_add(1),
+                            "reason": format!("expected {expected_pkg} on screen before step {}, but found {shown}", i.saturating_add(1)),
                         }));
                         break;
                     }
+                    tree = fresh;
                 }
                 *dispatched = true;
                 let refused = match adb.shell(serial, line) {
@@ -1266,15 +1308,7 @@ fn adb_walkthrough_replay(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
         .map(|(k, c)| {
             let mut cmp = compare_capture(&old_dir, old_captures.get(k), &dir, c, p.other_app);
             if let Some(exp) = expected_package.as_deref() {
-                let old_in_app = old_captures.get(k).and_then(|o| o.get("package")).and_then(Value::as_str).is_some_and(|op| original_app_package == Some(op));
-                let new_pkg = c.get("package").and_then(Value::as_str);
-                if old_in_app
-                    && new_pkg != Some(exp)
-                    && let Value::Object(map) = &mut cmp
-                {
-                    map.insert("changed".into(), json!(true));
-                    map.insert("expected_package_mismatch".into(), json!(true));
-                }
+                apply_replay_package_expectation(&mut cmp, old_captures.get(k), c, exp, original_app_package);
             }
             cmp
         })
@@ -1996,5 +2030,46 @@ mod tests {
         let cancel = craft_anything_platform::cancel::CancelToken::default();
         cancel.cancel();
         assert_eq!(lock_walkthrough_path_cancellable(&walk_dir, &cancel).unwrap_err().code, ErrorCode::Cancelled);
+    }
+
+    #[test]
+    fn replay_guard_and_comparison_enforce_both_in_app_and_external_packages() {
+        let old_captures = vec![
+            json!({"index": 0, "package": "com.orig.app"}),
+            json!({"index": 1, "package": "com.android.intentresolver"}),
+            json!({"index": 2, "package": null}),
+        ];
+        let guard = ReplayGuard {
+            expected_package: "com.rebuild.app",
+            original_app_package: Some("com.orig.app"),
+            old_captures: &old_captures,
+        };
+        assert_eq!(guard.expected_package_before(0), Some("com.rebuild.app"));
+        assert_eq!(guard.expected_package_before(1), Some("com.android.intentresolver"));
+        assert_eq!(guard.expected_package_before(2), None);
+
+        // External-app mismatch is flagged in capture comparison even under `other_app: true`.
+        let mut cmp_ext = json!({"changed": false, "same_app": false});
+        apply_replay_package_expectation(
+            &mut cmp_ext,
+            old_captures.get(1),
+            &json!({"package": "com.android.launcher"}),
+            "com.rebuild.app",
+            Some("com.orig.app"),
+        );
+        assert_eq!(cmp_ext["changed"], true);
+        assert_eq!(cmp_ext["expected_package_mismatch"], true);
+
+        // Matching external app stays unchanged.
+        let mut cmp_ext_ok = json!({"changed": false, "same_app": true});
+        apply_replay_package_expectation(
+            &mut cmp_ext_ok,
+            old_captures.get(1),
+            &json!({"package": "com.android.intentresolver"}),
+            "com.rebuild.app",
+            Some("com.orig.app"),
+        );
+        assert_eq!(cmp_ext_ok["changed"], false);
+        assert!(cmp_ext_ok.get("expected_package_mismatch").is_none());
     }
 }

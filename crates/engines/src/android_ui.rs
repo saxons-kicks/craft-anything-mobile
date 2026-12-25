@@ -66,12 +66,17 @@ pub struct UiNode {
     pub scrollable: bool,
     pub selected: bool,
     pub password: bool,
-    /// True when pre-redacted accessibility metadata (`content_desc`, `resource_id`, `hint`)
-    /// matched secret-field keywords (such as PIN or security code), even after `content_desc` is
-    /// redacted.
+    /// True when pre-truncation / pre-redacted accessibility metadata (`text`, `content_desc`,
+    /// `resource_id`, `hint`) matched secret-field keywords (such as PIN or security code), even
+    /// after truncation or redaction.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub looks_secret: bool,
-    /// A value above was longer than [`MAX_VALUE`] and was cut.
+    /// True when pre-truncation metadata (`text`, `content_desc`, `resource_id`, `hint`) matched
+    /// risky-action keywords (such as delete, buy, send, sign out), so automatic walkers never
+    /// approve a control whose risky suffix was truncated at [`MAX_VALUE`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub looks_risky: bool,
+    /// A value above was longer than [`MAX_VALUE`] (or `label` exceeded [`MAX_LABEL`]) and was cut.
     pub cut: bool,
     /// For a control a person can act on: its own text or description, or else the texts of the
     /// controls inside it (a list row's title and summary), joined with " · ". Empty otherwise.
@@ -216,24 +221,38 @@ fn link_labels(nodes: &mut [UiNode]) {
     }
     for i in 0..nodes.len() {
         let Some(n) = nodes.get(i) else { continue };
+        let child_risky = n.looks_risky;
+        let child_secret = n.looks_secret;
+        let child_cut = n.cut;
         let own = if n.text.is_empty() { n.content_desc.clone() } else { n.text.clone() };
+        let owner_idx = if n.interactive() { Some(i) } else { n.acts_through };
+        if let Some(o) = owner_idx
+            && o != i
+            && let Some(owner) = nodes.get_mut(o)
+        {
+            owner.looks_risky |= child_risky;
+            owner.looks_secret |= child_secret;
+            owner.cut |= child_cut;
+        }
         if own.is_empty() {
             continue;
         }
-        let owner = if n.interactive() { Some(i) } else { n.acts_through };
-        if let Some(owner) = owner.and_then(|o| nodes.get_mut(o))
-            && owner.label.len() < MAX_LABEL
-        {
-            if !owner.label.is_empty() {
-                owner.label.push_str(" · ");
-            }
-            owner.label.push_str(&own);
-            if owner.label.len() > MAX_LABEL {
-                let mut end = MAX_LABEL;
-                while end > 0 && !owner.label.is_char_boundary(end) {
-                    end -= 1;
+        if let Some(owner) = owner_idx.and_then(|o| nodes.get_mut(o)) {
+            if owner.label.len() < MAX_LABEL {
+                if !owner.label.is_empty() {
+                    owner.label.push_str(" · ");
                 }
-                owner.label.truncate(end);
+                owner.label.push_str(&own);
+                if owner.label.len() > MAX_LABEL {
+                    let mut end = MAX_LABEL;
+                    while end > 0 && !owner.label.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    owner.label.truncate(end);
+                    owner.cut = true;
+                }
+            } else {
+                owner.cut = true;
             }
         }
     }
@@ -341,9 +360,8 @@ fn capped(s: String) -> (String, bool) {
 fn node(id: usize, parent: Option<usize>, depth: usize, attrs: &str) -> UiNode {
     let mut n = UiNode { id, parent, depth, ..UiNode::default() };
     let mut text = String::new();
-    let mut raw_content_desc_secret = false;
-    let mut raw_hint_secret = false;
-    let mut raw_resource_id_secret = false;
+    let mut raw_secret = false;
+    let mut raw_risky = false;
     for (key, value) in Attrs::new(attrs).take(64) {
         let flag = value == "true";
         let mut keep = |slot: &mut String, value: String| {
@@ -351,27 +369,34 @@ fn node(id: usize, parent: Option<usize>, depth: usize, attrs: &str) -> UiNode {
             *slot = v;
             n.cut |= cut;
         };
-        let has_secret_word = |v: &str| {
+        let classify = |v: &str, secret: &mut bool, risky: &mut bool| {
             let lower = v.to_lowercase();
-            crate::android_walk::SECRET_WORDS.iter().any(|w| lower.contains(w))
+            if crate::android_walk::SECRET_WORDS.iter().any(|w| lower.contains(w)) {
+                *secret = true;
+            }
+            if crate::android_walk::RISKY_WORDS.iter().any(|w| lower.contains(w)) {
+                *risky = true;
+            }
         };
         match key {
             "class" => keep(&mut n.class, value),
             "package" => keep(&mut n.package, value),
             "resource-id" => {
-                // Classify full metadata before `capped` truncates at `MAX_VALUE`.
-                raw_resource_id_secret = has_secret_word(&value);
+                classify(&value, &mut raw_secret, &mut raw_risky);
                 keep(&mut n.resource_id, value);
             }
             "content-desc" => {
-                raw_content_desc_secret = has_secret_word(&value);
+                classify(&value, &mut raw_secret, &mut raw_risky);
                 keep(&mut n.content_desc, value);
             }
             "hint" => {
-                raw_hint_secret = has_secret_word(&value);
+                classify(&value, &mut raw_secret, &mut raw_risky);
                 keep(&mut n.hint, value);
             }
-            "text" => keep(&mut text, value),
+            "text" => {
+                classify(&value, &mut raw_secret, &mut raw_risky);
+                keep(&mut text, value);
+            }
             "bounds" => n.bounds = parse_bounds(&value),
             "clickable" => n.clickable = flag,
             "long-clickable" => n.long_clickable = flag,
@@ -388,10 +413,11 @@ fn node(id: usize, parent: Option<usize>, depth: usize, attrs: &str) -> UiNode {
     }
     // Attributes come in any order, so the text is decided only once class and `password` are known.
     // Raw accessibility descriptions are cleared on password and editable fields (apps often echo
-    // typed text into `content-desc`), while `looks_secret` keeps the pre-truncation classification
-    // across `content-desc`, `hint`, and `resource-id`.
+    // typed text into `content-desc`), while `looks_secret` and `looks_risky` preserve the
+    // pre-truncation classification across `text`, `content-desc`, `hint`, and `resource-id`.
+    n.looks_secret = n.password || raw_secret;
+    n.looks_risky = raw_risky;
     if n.password || is_editable(&n.class) {
-        n.looks_secret = n.password || raw_content_desc_secret || raw_hint_secret || raw_resource_id_secret;
         n.text_hidden = !text.is_empty() || !n.content_desc.is_empty();
         n.content_desc.clear();
     } else {

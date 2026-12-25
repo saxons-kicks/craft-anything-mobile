@@ -168,10 +168,118 @@ fn tree_is_partial(tree: &Value) -> bool {
         || tree.get("nodes").and_then(Value::as_array).is_some_and(|a| a.len() > MAX_CONTROLS)
 }
 
-/// Whether `n` is a clickable control eligible to be considered a tap candidate (before checking
-/// bounds or mutable `enabled` state).
-fn eligible_clickable(n: &Value) -> bool {
-    flag(n, "clickable") && !flag(n, "checkable") && !typed_into(n) && !says(n, RISKY_WORDS)
+/// Tree-level index for evaluating a tap target's safety across itself, its label-bearing
+/// descendants, and its ancestors (so a clickable row wrapping a focusable `"Delete account"` child
+/// or living inside a risky ancestor is never approved).
+struct TreeSafety<'a> {
+    nodes: Vec<&'a Value>,
+    parent: Vec<Option<usize>>,
+    children: Vec<Vec<usize>>,
+}
+
+impl<'a> TreeSafety<'a> {
+    fn build(tree: &'a Value) -> Self {
+        let list: Vec<&'a Value> = nodes(tree).collect();
+        let mut id_to_idx = std::collections::HashMap::with_capacity(list.len());
+        for (idx, n) in list.iter().enumerate() {
+            if let Some(id) = n.get("id").and_then(Value::as_u64).and_then(|v| usize::try_from(v).ok()) {
+                id_to_idx.entry(id).or_insert(idx);
+            }
+        }
+        let mut parent = vec![None; list.len()];
+        let mut children = vec![Vec::new(); list.len()];
+        for (idx, n) in list.iter().enumerate() {
+            let p_idx = n
+                .get("parent")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .and_then(|pid| id_to_idx.get(&pid).copied())
+                .filter(|&p| p != idx);
+            parent[idx] = p_idx;
+            if let Some(p) = p_idx {
+                children[p].push(idx);
+            }
+            if let Some(a_idx) = n
+                .get("acts_through")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .and_then(|aid| id_to_idx.get(&aid).copied())
+                .filter(|&a| a != idx && Some(a) != p_idx)
+            {
+                children[a_idx].push(idx);
+            }
+        }
+        Self { nodes: list, parent, children }
+    }
+
+    /// Whether `idx` itself carries secret, risky, or truncated safety metadata.
+    fn unsafe_self(&self, idx: usize) -> bool {
+        let n = self.nodes[idx];
+        typed_into(n) || flag(n, "looks_risky") || flag(n, "cut") || says(n, RISKY_WORDS)
+    }
+
+    /// Whether `idx`, any non-clickable (including focusable) descendant, any descendant overlapping
+    /// `idx`'s tap centre, or any ancestor carries risky, secret, or truncated safety metadata.
+    fn target_unsafe(&self, idx: usize) -> bool {
+        if self.unsafe_self(idx) {
+            return true;
+        }
+        let tap_point = centre(self.nodes[idx]).map(|(x, y, _, _)| (i64::from(x), i64::from(y)));
+        let contains_point = |n: &Value, (px, py): (i64, i64)| -> bool {
+            let Some(b) = n.get("bounds") else { return false };
+            let edge = |k: &str| b.get(k).and_then(Value::as_i64);
+            let (Some(l), Some(t), Some(r), Some(bt)) = (edge("left"), edge("top"), edge("right"), edge("bottom")) else {
+                return false;
+            };
+            px >= l && px <= r && py >= t && py <= bt
+        };
+        // Walk descendants: always inspect non-clickable (including focusable) children, and also
+        // inspect any clickable descendant whose bounds cover the tap centre.
+        let mut visited = vec![false; self.nodes.len()];
+        visited[idx] = true;
+        let mut stack: Vec<usize> = self.children[idx].clone();
+        while let Some(c) = stack.pop() {
+            if visited[c] {
+                continue;
+            }
+            visited[c] = true;
+            let child = self.nodes[c];
+            let separate_clickable = flag(child, "clickable") && !tap_point.is_some_and(|pt| contains_point(child, pt));
+            if separate_clickable {
+                continue;
+            }
+            if self.unsafe_self(c) {
+                return true;
+            }
+            for &gc in &self.children[c] {
+                if !visited[gc] {
+                    stack.push(gc);
+                }
+            }
+        }
+        // Walk ancestors (bounded to 64 hops with cycle guard).
+        let has_metadata = |n: &Value| ["label", "resource_id", "content_desc", "hint", "text"].iter().any(|k| !text(n, k).is_empty());
+        let mut cur = self.parent[idx];
+        let mut hops = 0usize;
+        while let Some(a) = cur {
+            if hops >= 64 || a == idx {
+                break;
+            }
+            hops += 1;
+            let anc = self.nodes[a];
+            if typed_into(anc) || flag(anc, "looks_risky") || says(anc, RISKY_WORDS) || (flag(anc, "cut") && has_metadata(anc)) {
+                return true;
+            }
+            cur = self.parent[a];
+        }
+        false
+    }
+
+    /// Whether node `idx` is a clickable control eligible to be tapped (before bounds / `enabled`).
+    fn eligible_clickable(&self, idx: usize) -> bool {
+        let n = self.nodes[idx];
+        flag(n, "clickable") && !flag(n, "checkable") && !self.target_unsafe(idx)
+    }
 }
 
 struct Candidates {
@@ -209,17 +317,21 @@ fn unique_clickable_rids(tree: &Value) -> BTreeSet<String> {
 ///   before filtering on mutable `enabled` state so disabling a row does not reassign another row's
 ///   key.
 fn candidates_with_duplicates(tree: &Value, unique_rids: &BTreeSet<String>) -> Candidates {
+    let safety = TreeSafety::build(tree);
     let mut clickable_rid_counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
-    for n in nodes(tree).filter(|n| flag(n, "clickable") && !flag(n, "checkable")) {
-        let rid = text(n, "resource_id");
-        if !rid.is_empty() {
-            *clickable_rid_counts.entry(rid.to_string()).or_insert(0) += 1;
+    for &n in &safety.nodes {
+        if flag(n, "clickable") && !flag(n, "checkable") {
+            let rid = text(n, "resource_id");
+            if !rid.is_empty() {
+                *clickable_rid_counts.entry(rid.to_string()).or_insert(0) += 1;
+            }
         }
     }
     let ambiguous_unique_id = unique_rids.iter().any(|rid| clickable_rid_counts.get(rid).copied().unwrap_or(0) > 1);
-    let mut found: Vec<(i64, i64, String, String, u32, u32, bool)> = nodes(tree)
-        .filter(|n| eligible_clickable(n))
-        .filter_map(|n| {
+    let mut found: Vec<(i64, i64, String, String, u32, u32, bool)> = (0..safety.nodes.len())
+        .filter(|&idx| safety.eligible_clickable(idx))
+        .filter_map(|idx| {
+            let n = safety.nodes[idx];
             let rid = text(n, "resource_id").to_string();
             let base = name(n);
             centre(n).map(|(x, y, top, left)| (top, left, rid, base, x, y, flag(n, "enabled")))
@@ -253,13 +365,21 @@ fn candidates_with_duplicates(tree: &Value, unique_rids: &BTreeSet<String>) -> C
 /// Whether `current` contains an enabled eligible control whose bounds are missing even though a
 /// control with the same name had valid bounds on `first`.
 fn lacks_bounds_for_known_control(first_bounded: &BTreeSet<String>, current: &Value) -> bool {
-    nodes(current).any(|n| eligible_clickable(n) && flag(n, "enabled") && centre(n).is_none() && first_bounded.contains(&name(n)))
+    let safety = TreeSafety::build(current);
+    (0..safety.nodes.len()).any(|idx| {
+        let n = safety.nodes[idx];
+        safety.eligible_clickable(idx) && flag(n, "enabled") && centre(n).is_none() && first_bounded.contains(&name(n))
+    })
 }
 
 /// Whether `tree` contains an enabled eligible clickable control whose bounds are absent (`null`
 /// or omitted), as opposed to zero-area or off-screen bounds.
 fn has_missing_bounds(tree: &Value) -> bool {
-    nodes(tree).any(|n| eligible_clickable(n) && flag(n, "enabled") && n.get("bounds").is_none_or(Value::is_null))
+    let safety = TreeSafety::build(tree);
+    (0..safety.nodes.len()).any(|idx| {
+        let n = safety.nodes[idx];
+        safety.eligible_clickable(idx) && flag(n, "enabled") && n.get("bounds").is_none_or(Value::is_null)
+    })
 }
 
 /// The next step. `first` is the capture of the app's first screen and `current` the last one;
@@ -561,5 +681,52 @@ mod tests {
         // Once both originally eligible controls were tried, newly enabled Promo is still skipped and AllTried holds.
         let both_tried = Plan { tried: ["id:com.me.app:id/open".to_string(), "id:com.me.app:id/details".to_string()].into(), taps: 2 };
         assert_eq!(next(&both_tried, &first, &flipped, "com.me.app", false), Next::Done(Why::AllTried));
+    }
+
+    #[test]
+    fn truncated_metadata_and_risky_descendants_or_ancestors_are_rejected_while_safe_rows_tap() {
+        // 1. A clickable button whose text was truncated (`cut: true`) or flagged `looks_risky` is rejected.
+        let cut_btn = with(node("Button", "Safe prefix", 100, 0), "cut", json!(true));
+        let risky_flag = with(node("Button", "Safe prefix", 250, 0), "looks_risky", json!(true));
+        let safe_btn = node("Button", "About", 400, 0);
+        let t_cut = screen(vec![cut_btn, risky_flag, safe_btn]);
+        assert_eq!(tap(&next(&Plan::default(), &t_cut, &t_cut, "com.me.app", false)).0, "Button \"About\"");
+
+        // 2. A clickable row with no own text wrapping a non-clickable, focusable child labelled
+        // "Delete account" (so `link_labels` kept the label on the child) must NOT be tapped;
+        // a sibling clickable row wrapping a safe focusable child MUST still be tapped.
+        let xml = r#"<hierarchy>
+            <node class="android.widget.LinearLayout" package="com.me.app" clickable="true" enabled="true" bounds="[0,100][800,220]">
+                <node class="android.widget.TextView" package="com.me.app" focusable="true" enabled="true" text="Delete account" bounds="[20,120][780,200]" />
+            </node>
+            <node class="android.widget.LinearLayout" package="com.me.app" clickable="true" enabled="true" bounds="[0,300][800,420]">
+                <node class="android.widget.TextView" package="com.me.app" focusable="true" enabled="true" text="Profile" bounds="[20,320][780,400]" />
+            </node>
+        </hierarchy>"#;
+        let parsed = crate::android_ui::parse(xml).unwrap();
+        let tree_val = serde_json::to_value(&parsed).unwrap();
+        let step = next(&Plan::default(), &tree_val, &tree_val, "com.me.app", false);
+        assert_eq!(tap(&step).2, 360, "must skip the Delete account row (y=160) and tap the safe Profile row (y=360)");
+
+        // 3. A clickable button nested inside a risky ancestor is also rejected.
+        let xml_anc = r#"<hierarchy>
+            <node class="android.widget.FrameLayout" package="com.me.app" content-desc="Delete account" enabled="true" bounds="[0,100][800,220]">
+                <node class="android.widget.Button" package="com.me.app" clickable="true" enabled="true" text="Confirm" bounds="[20,120][300,200]" />
+            </node>
+            <node class="android.widget.Button" package="com.me.app" clickable="true" enabled="true" text="Help" bounds="[20,300][300,400]" />
+        </hierarchy>"#;
+        let tree_anc = serde_json::to_value(crate::android_ui::parse(xml_anc).unwrap()).unwrap();
+        assert_eq!(tap(&next(&Plan::default(), &tree_anc, &tree_anc, "com.me.app", false)).0, "Button \"Help\"");
+
+        // 4. A button with 2048 'x' characters followed by " Delete account" sets both `cut` and
+        // `looks_risky` during parsing and is never tapped by the planner.
+        let long_risky = format!("{} Delete account", "x".repeat(crate::android_ui::MAX_VALUE));
+        let xml_long = format!(
+            "<hierarchy><node class=\"android.widget.Button\" package=\"com.me.app\" clickable=\"true\" enabled=\"true\" text=\"{long_risky}\" bounds=\"[0,100][400,200]\" /></hierarchy>"
+        );
+        let parsed_long = crate::android_ui::parse(&xml_long).unwrap();
+        assert!(parsed_long.nodes[0].cut && parsed_long.nodes[0].looks_risky);
+        let tree_long = serde_json::to_value(&parsed_long).unwrap();
+        assert_eq!(next(&Plan::default(), &tree_long, &tree_long, "com.me.app", false), Next::Done(Why::AllTried));
     }
 }
