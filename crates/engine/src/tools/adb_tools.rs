@@ -1173,7 +1173,7 @@ fn device_api_level(adb: &Adb, serial: &str) -> Option<u32> {
 /// Android 9 (API 28)+ accepts `-R` (disallow replacement), which prevents Android 17+ from
 /// silently overwriting an existing package when `-r` is omitted; Android 8.1 and older reject
 /// `-R` as an unknown option and already refuse replacement when `-r` is omitted.
-fn install_args<'a>(replace: bool, api_level: Option<u32>, apk_s: &'a str) -> Vec<&'a str> {
+fn install_args(replace: bool, api_level: Option<u32>, apk_s: &str) -> Vec<&str> {
     if replace {
         vec!["install", "-r", apk_s]
     } else if api_level.is_none_or(|v| v >= 28) {
