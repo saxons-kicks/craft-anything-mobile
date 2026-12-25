@@ -202,6 +202,7 @@ impl Player for Android {
 
         let adb = adb_tools::adb_for(ctx)?;
         let pre_install = adb_tools::probe_installed_apk(&adb, &serial, &package);
+        ctx.cancel.check()?;
         let pre_install_state = pre_install.as_str();
         let pre_install_apk_sha256 = pre_install.sha256().map(str::to_string);
         let installed_apk_sha256 = staged.sha256.clone();

@@ -1163,18 +1163,57 @@ fn adb_file_upload(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
     done(e)
 }
 
+/// Query the device's Android API level (`ro.build.version.sdk`), or `None` if unavailable.
+fn device_api_level(adb: &Adb, serial: &str) -> Option<u32> {
+    let out = adb.shell(serial, "getprop ro.build.version.sdk").ok()?;
+    out.success.then(|| out.stdout_text().trim().parse::<u32>().ok()).flatten()
+}
+
+/// Choose `adb install` arguments for `replace` and the device's API level.
+/// Android 9 (API 28)+ accepts `-R` (disallow replacement), which prevents Android 17+ from
+/// silently overwriting an existing package when `-r` is omitted; Android 8.1 and older reject
+/// `-R` as an unknown option and already refuse replacement when `-r` is omitted.
+fn install_args<'a>(replace: bool, api_level: Option<u32>, apk_s: &'a str) -> Vec<&'a str> {
+    if replace {
+        vec!["install", "-r", apk_s]
+    } else if api_level.is_none_or(|v| v >= 28) {
+        vec!["install", "-R", apk_s]
+    } else {
+        vec!["install", apk_s]
+    }
+}
+
+/// Whether `adb install -R` output indicates an older adb/device that does not recognize `-R`.
+fn is_unknown_no_replace_flag(combined: &str) -> bool {
+    let lower = combined.to_ascii_lowercase();
+    combined.contains("-R")
+        && (lower.contains("unknown option") || lower.contains("unrecognized option") || lower.contains("illegal option") || lower.contains("invalid option"))
+}
+
 /// Install `apk` on the online device `serial` (both already validated) with `adb install`
-/// (`-r` with `replace`); returns the end of what adb printed. Shared by `adb_app_install` and Play.
+/// (`-r` with `replace`, `-R` on API 28+ when `!replace` so an existing copy is never overwritten);
+/// returns the end of what adb printed. Shared by `adb_app_install` and Play.
 pub(crate) fn install_apk(adb: &Adb, serial: &str, apk: &std::path::Path, replace: bool) -> Result<String, ToolError> {
     let adb = adb.clone().timeout(Duration::from_secs(300)).idle_timeout(Duration::from_secs(120));
     ensure_online(&adb, serial)?;
     let apk_s = apk.to_string_lossy().into_owned();
-    let args: Vec<&str> = if replace { vec!["install", "-r", &apk_s] } else { vec!["install", &apk_s] };
-    let out = adb.targeted(serial, args)?;
-    let combined = format!("{}{}", out.stdout_text(), out.stderr_text());
+    let api_level = if replace { None } else { device_api_level(&adb, serial) };
+    let args = install_args(replace, api_level, &apk_s);
+    let used_no_replace_flag = args.contains(&"-R");
+    let mut out = adb.targeted(serial, args)?;
+    let mut combined = format!("{}{}", out.stdout_text(), out.stderr_text());
+    // Older Android 8.1 / legacy adb binaries reject `-R` as an unknown option and natively refuse
+    // replacement when `-r` is omitted; retry once without `-R` only for that specific error.
+    if used_no_replace_flag && (!out.success || !combined.contains("Success")) && is_unknown_no_replace_flag(&combined) {
+        out = adb.targeted(serial, ["install", &apk_s])?;
+        combined = format!("{}{}", out.stdout_text(), out.stderr_text());
+    }
     if !out.success || !combined.contains("Success") {
         let failure = install_failure(&combined);
         let remediation = match failure.as_deref() {
+            Some("INSTALL_FAILED_ALREADY_EXISTS") => {
+                "This app is already installed on the device; pass replace: true to overwrite it, or uninstall it first."
+            }
             Some("INSTALL_FAILED_UPDATE_INCOMPATIBLE") => {
                 "An app with this package name and another signature is installed; remove it with adb_app_remove, then try again."
             }
@@ -1653,6 +1692,7 @@ pub fn clear_disposable_app_data(
             return Err(ToolError::new(ErrorCode::NotFound, format!("{package} is no longer installed on {serial}; cannot clear its app data.")));
         }
         InstalledApkState::Unknown => {
+            cancel.check()?;
             return Err(ToolError::new(
                 ErrorCode::ProgramFailed,
                 format!("Could not verify the installed APK digest of {package} on {serial}; refusing to clear its app data."),
@@ -1777,6 +1817,14 @@ mod tests {
         assert_eq!(install_failure(said).as_deref(), Some("INSTALL_FAILED_UPDATE_INCOMPATIBLE"));
         assert_eq!(install_failure("Failure [INSTALL_PARSE_FAILED_NO_CERTIFICATES]").as_deref(), Some("INSTALL_PARSE_FAILED_NO_CERTIFICATES"));
         assert_eq!(install_failure("error: device offline"), None);
+        // `-R` is used on API 28+ (and when API level is unknown) when `replace` is false, omitted on API <= 27.
+        assert_eq!(install_args(true, Some(35), "app.apk"), vec!["install", "-r", "app.apk"]);
+        assert_eq!(install_args(false, Some(35), "app.apk"), vec!["install", "-R", "app.apk"]);
+        assert_eq!(install_args(false, None, "app.apk"), vec!["install", "-R", "app.apk"]);
+        assert_eq!(install_args(false, Some(27), "app.apk"), vec!["install", "app.apk"]);
+        assert!(is_unknown_no_replace_flag("Error: Unknown option: -R"));
+        assert!(is_unknown_no_replace_flag("adb: unknown option -- -R"));
+        assert!(!is_unknown_no_replace_flag("Failure [INSTALL_FAILED_ALREADY_EXISTS]"));
     }
 
     #[test]
@@ -1801,6 +1849,11 @@ mod tests {
         let unverified =
             clear_disposable_app_data(&s.settings, "emulator-5554", "com.example.app", &"a".repeat(64), &crate::CancelToken::default()).unwrap_err();
         assert_eq!(unverified.code, ErrorCode::ProgramFailed);
+        // A cancelled token must propagate ErrorCode::Cancelled rather than ProgramFailed.
+        let cancelled = crate::CancelToken::default();
+        cancelled.cancel();
+        let canc_err = clear_disposable_app_data(&s.settings, "emulator-5554", "com.example.app", &"a".repeat(64), &cancelled).unwrap_err();
+        assert_eq!(canc_err.code, ErrorCode::Cancelled);
         let e = Engine::new(s);
         let err = e
             .call(

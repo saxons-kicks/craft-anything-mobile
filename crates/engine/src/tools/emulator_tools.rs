@@ -255,7 +255,7 @@ fn merge_poll(prev: Option<Running>, snap: &PollSnapshot, owned_serial: Option<&
 struct HeadlessRecord {
     avd_name: String,
     boot_id: Option<String>,
-    launched: Launched,
+    launched: Arc<Launched>,
 }
 
 /// The emulators this session (and its run engines) started without a window and hasn't stopped,
@@ -315,7 +315,10 @@ pub(crate) fn started_headless(ctx: &mut Ctx<'_>, serial: &str, expected_avd: &s
             match emulator_boot_id(&adb, serial) {
                 Some(current_id) if current_id == expected_id => true,
                 Some(_) => {
-                    reg.0.lock().unwrap_or_else(PoisonError::into_inner).remove(serial);
+                    let mut map = reg.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    if map.get(serial).is_some_and(|r| r.avd_name == expected_avd && r.boot_id.as_deref() == Some(expected_id.as_str())) {
+                        map.remove(serial);
+                    }
                     false
                 }
                 None => false,
@@ -328,13 +331,12 @@ pub(crate) fn started_headless(ctx: &mut Ctx<'_>, serial: &str, expected_avd: &s
 }
 
 /// Verify that `serial` (running `expected_avd`) is still the exact headless emulator instance
-/// launched by this engine family and stop ONLY that instance. Returns `Ok(true)` if our verified
-/// headless instance was stopped, `Ok(false)` if it had already exited or been confirmed replaced
-/// by a different instance (leaving any successor untouched), or `Err` if identity verification
-/// failed transiently (retaining the headless record so a retry can still verify and stop it).
+/// launched by this engine family and stop ONLY that owned process handle. Never sends a
+/// serial-addressed `adb emu kill` (so a successor reusing `serial` after verification can never
+/// be stopped), and retains the record until shutdown succeeds or replacement/exit is confirmed.
 pub(crate) fn stop_verified_headless(ctx: &mut Ctx<'_>, serial: &str, expected_avd: &str) -> Result<bool, ToolError> {
     let reg = headless(ctx);
-    let snapshot = {
+    let (expected_boot_id, launched) = {
         let mut map = reg.0.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(rec) = map.get(serial) else {
             return Ok(false);
@@ -343,68 +345,49 @@ pub(crate) fn stop_verified_headless(ctx: &mut Ctx<'_>, serial: &str, expected_a
             map.remove(serial);
             return Ok(false);
         }
-        let ended = rec.launched.ended().is_some();
-        if rec.boot_id.is_none() && ended {
+        // If our own launcher process already exited, we no longer own any live emulator handle
+        // for this serial; remove the stale record and leave any successor untouched.
+        if rec.launched.ended().is_some() {
             map.remove(serial);
             return Ok(false);
         }
-        (rec.boot_id.clone(), ended)
+        (rec.boot_id.clone(), Arc::clone(&rec.launched))
     };
-    let (expected_boot_id, _ended) = snapshot;
     let adb = quick_adb(ctx).ok_or_else(adb_missing)?;
     let started = Instant::now();
     let deadline = started + STOP_WAIT;
-    match expected_boot_id {
-        Some(expected_id) => {
-            // Verify boot_id BEFORE removing the record: a transient `None` must retain the
-            // record and fail rather than silently forgetting our headless emulator.
-            match emulator_boot_id(&adb, serial) {
-                Some(current_id) if current_id == expected_id => {
-                    let rec = {
-                        let mut map = reg.0.lock().unwrap_or_else(PoisonError::into_inner);
-                        let matches = map.get(serial).is_some_and(|r| r.avd_name == expected_avd && r.boot_id.as_deref() == Some(expected_id.as_str()));
-                        if matches { map.remove(serial) } else { None }
-                    };
-                    let Some(rec) = rec else {
-                        return Ok(false);
-                    };
-                    let _ = adb.targeted(serial, ["emu", "kill"]);
-                    rec.launched.stop();
-                }
-                Some(_) => {
-                    // Confirmed replacement by a different boot_id: drop our stale record and
-                    // leave the successor untouched.
-                    let mut map = reg.0.lock().unwrap_or_else(PoisonError::into_inner);
-                    if map.get(serial).is_some_and(|r| r.avd_name == expected_avd && r.boot_id.as_deref() == Some(expected_id.as_str())) {
-                        map.remove(serial);
-                    }
-                    return Ok(false);
-                }
-                None => {
-                    return Err(ToolError::new(
-                        ErrorCode::ProgramFailed,
-                        format!("Could not verify whether {serial} ({expected_avd}) is still the headless emulator this session started before stopping it."),
-                    )
-                    .with_remediation("Try again in a moment, or close the emulator manually."));
-                }
-            }
-        }
-        None => {
-            // Without a recorded boot_id, stop only our own launcher child handle directly rather
-            // than sending `emu kill` to whatever process may now own `serial`.
-            let rec = {
+    if let Some(expected_id) = expected_boot_id.as_deref() {
+        // Verify boot_id BEFORE stopping: a transient `None` retains the record and fails rather
+        // than forgetting our headless emulator; a mismatched boot_id confirms replacement.
+        match emulator_boot_id(&adb, serial) {
+            Some(current_id) if current_id == expected_id => {}
+            Some(_) => {
                 let mut map = reg.0.lock().unwrap_or_else(PoisonError::into_inner);
-                let matches = map.get(serial).is_some_and(|r| r.avd_name == expected_avd && r.boot_id.is_none());
-                if matches { map.remove(serial) } else { None }
-            };
-            let Some(rec) = rec else {
-                return Ok(false);
-            };
-            if rec.launched.ended().is_some() {
+                if map
+                    .get(serial)
+                    .is_some_and(|r| r.avd_name == expected_avd && r.boot_id.as_deref() == Some(expected_id) && Arc::ptr_eq(&r.launched, &launched))
+                {
+                    map.remove(serial);
+                }
                 return Ok(false);
             }
-            rec.launched.stop();
+            None => {
+                return Err(ToolError::new(
+                    ErrorCode::ProgramFailed,
+                    format!("Could not verify whether {serial} ({expected_avd}) is still the headless emulator this session started before stopping it."),
+                )
+                .with_remediation("Try again in a moment, or close the emulator manually."));
+            }
         }
+    }
+    // Stop strictly via our owned child handle (JobObject on Windows / ProcessGroup on Unix),
+    // never via serial-addressed `emu kill`, and keep the record until shutdown is confirmed.
+    if !launched.stop() {
+        return Err(ToolError::new(
+            ErrorCode::ProgramFailed,
+            format!("Could not confirm that the headless emulator process for {serial} ({expected_avd}) stopped."),
+        )
+        .with_remediation("Close the emulator manually, or try again in a moment."));
     }
     let gone = wait_until_gone(ctx, &adb, serial, deadline)?;
     if !gone {
@@ -413,6 +396,10 @@ pub(crate) fn stop_verified_headless(ctx: &mut Ctx<'_>, serial: &str, expected_a
             format!("{serial} was asked to shut down so it could reopen with a window, but adb still lists it after {} s.", STOP_WAIT.as_secs()),
         )
         .with_remediation("Close the emulator's window, or try again in a moment."));
+    }
+    let mut map = reg.0.lock().unwrap_or_else(PoisonError::into_inner);
+    if map.get(serial).is_some_and(|r| r.avd_name == expected_avd && r.boot_id == expected_boot_id && Arc::ptr_eq(&r.launched, &launched)) {
+        map.remove(serial);
     }
     Ok(true)
 }
@@ -633,7 +620,7 @@ pub(crate) fn start_emulator(ctx: &mut Ctx<'_>, name: &str, options: StartOption
                         .0
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
-                        .insert(serial, HeadlessRecord { avd_name: name.to_string(), boot_id: None, launched: l });
+                        .insert(serial, HeadlessRecord { avd_name: name.to_string(), boot_id: None, launched: Arc::new(l) });
                 }
             }
             return Err(err);
@@ -770,7 +757,7 @@ pub(crate) fn start_emulator(ctx: &mut Ctx<'_>, name: &str, options: StartOption
                 let budget = rem.min(QUICK);
                 emulator_boot_id(&adb.clone().timeout(budget).idle_timeout(budget), &r.serial)
             });
-            headless(ctx).0.lock().unwrap_or_else(PoisonError::into_inner).insert(serial, HeadlessRecord { avd_name: name.to_string(), boot_id, launched: l });
+            headless(ctx).0.lock().unwrap_or_else(PoisonError::into_inner).insert(serial, HeadlessRecord { avd_name: name.to_string(), boot_id, launched: Arc::new(l) });
         } else {
             l.stop();
         }
@@ -1187,14 +1174,15 @@ mod tests {
         let mut session = crate::testing::session();
         session.settings.engines.tools.adb = Some(adb);
         let log = session.config_dir().join("dummy.log");
-        let prog = if cfg!(windows) { "cmd.exe" } else { "true" };
-        let args: &[&str] = if cfg!(windows) { &["/C", "exit", "0"] } else { &[] };
-        let launched = Launch::new(prog).args(args).hide_console().log_to(&log).label("dummy").start_watched().unwrap();
+        // Spawn a short-lived sleeping child so `launched.ended()` stays `None` during verification.
+        let prog = if cfg!(windows) { "ping" } else { "sleep" };
+        let args: &[&str] = if cfg!(windows) { &["-n", "6", "127.0.0.1"] } else { &["5"] };
+        let launched = Arc::new(Launch::new(prog).args(args).hide_console().log_to(&log).label("dummy").start_watched().unwrap());
         let reg = Arc::new(HeadlessEmulators::default());
-        reg.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert("emulator-5554".into(), HeadlessRecord { avd_name: "Phone".into(), boot_id: Some("boot-123".into()), launched });
+        reg.0.lock().unwrap_or_else(PoisonError::into_inner).insert(
+            "emulator-5554".into(),
+            HeadlessRecord { avd_name: "Phone".into(), boot_id: Some("boot-123".into()), launched: Arc::clone(&launched) },
+        );
         session.ext.insert(reg.clone());
         let noop = |_: crate::tool::Progress| {};
         let mut ctx = Ctx { tool: "project_play", session: &mut session, cancel: crate::CancelToken::default(), progress: &noop, caller: Caller::Cli };
@@ -1204,5 +1192,24 @@ mod tests {
             reg.0.lock().unwrap_or_else(PoisonError::into_inner).contains_key("emulator-5554"),
             "transient boot_id failure must retain the headless record for retry"
         );
+
+        // Even without a boot_id, if shutdown is cancelled during `wait_until_gone`, the record is
+        // still retained instead of being dropped before shutdown confirmation.
+        let launched2 = Arc::new(Launch::new(prog).args(args).hide_console().log_to(&log).label("dummy2").start_watched().unwrap());
+        reg.0.lock().unwrap_or_else(PoisonError::into_inner).insert(
+            "emulator-5556".into(),
+            HeadlessRecord { avd_name: "Phone".into(), boot_id: None, launched: Arc::clone(&launched2) },
+        );
+        let cancelled = crate::CancelToken::default();
+        cancelled.cancel();
+        let mut ctx2 = Ctx { tool: "project_play", session: &mut session, cancel: cancelled, progress: &noop, caller: Caller::Cli };
+        let err2 = stop_verified_headless(&mut ctx2, "emulator-5556", "Phone").unwrap_err();
+        assert_eq!(err2.code, ErrorCode::Cancelled);
+        assert!(
+            reg.0.lock().unwrap_or_else(PoisonError::into_inner).contains_key("emulator-5556"),
+            "cancelled wait_until_gone must retain the headless record"
+        );
+        let _ = launched.stop();
+        let _ = launched2.stop();
     }
 }
